@@ -566,7 +566,7 @@ def parse_arch_tool_calls(reply, tools, tool_reply=None):
             _sideband_text, calls = parse_k3_tool_calls(tool_reply, tools)
             return reply.strip(), calls
         return parse_k3_tool_calls(reply, tools)  # compatibility with pre-#1147 engines
-    if ARCH == "qwen38":
+    if ARCH in ("qwen36", "qwen38"):   # same XML-ish call syntax
         return parse_qwen38_tool_calls(reply, tools)
     return parse_tool_calls(reply, tools)
 
@@ -1215,38 +1215,107 @@ def render_chat_olmoe(messages, enable_thinking=False, reasoning_effort=None, to
 
 def render_chat_qwen(messages, enable_thinking=False, reasoning_effort=None, tools=None,
                      tool_choice=None):
-    """Text-only subset of Qwen3.6's chat_template: <|im_start|>role\\n ...
-    <|im_end|>\\n frames, then the generation prompt. The official template
-    opens a mandatory <think> block after `<|im_start|>assistant\\n` — the
-    model was never trained on the bare `assistant\\n` state, and greedy
-    argmax there lands on an EOS special (measured: gen=0). With thinking
-    disabled the template pre-closes the block instead; both branches are
-    mirrored here byte for byte."""
+    """Qwen3.6's chat_template (text only), transcribed like render_chat_qwen38.
+
+    Tools use the same XML-ish syntax and `# Tools` system block as Qwen3.8
+    (the two templates agree byte for byte there). The generation prompt opens
+    a mandatory <think> block after `<|im_start|>assistant\n` -- the model was
+    never trained on the bare `assistant\n` state, and greedy argmax there
+    lands on an EOS special (measured: gen=0); with thinking disabled the
+    template pre-closes the block instead.
+
+    One deliberate default differs: the template's own `preserve_thinking`
+    switch is ON (QWEN36_KEEP_THINK=0 turns it off). Off, every assistant turn
+    before the last user query loses its think block, so each new user turn
+    rewrites the earlier replies and the engine has to prefill them again; on,
+    a reply is rendered as it was generated and the engine's prompt cache
+    resumes after it."""
     if not isinstance(messages, list) or not messages:
         raise APIError(400, "`messages` must be a non-empty array.", "messages")
-    if tools or tool_choice not in (None, "none"):
-        raise APIError(400, "Tool use is not wired up for the qwen36 engine yet.",
-                       "tools", "unsupported_parameter")
-    parts = []
+    if tool_choice in ("none",):
+        tools = None                              # the client forbade them: do not offer any
+    if tools is not None and not isinstance(tools, list):
+        raise APIError(400, "`tools` must be an array.", "tools")
+    preserve = os.environ.get("QWEN36_KEEP_THINK", "1") != "0"
+
+    roles, texts = [], []
     for index, message in enumerate(messages):
         if not isinstance(message, dict):
             raise APIError(400, "Each message must be an object.", f"messages.{index}")
         role = message.get("role")
         if role == "developer":
             role = "system"
-        if role not in ("system", "user", "assistant"):
+        if role not in ("system", "user", "assistant", "tool"):
             raise APIError(400, f"Unsupported role {role!r}.", f"messages.{index}.role")
+        if role == "system" and index != 0:
+            raise APIError(400, "System message must be at the beginning.",
+                           f"messages.{index}.role")
         raw = message.get("content")
-        text = content_text(raw, f"messages.{index}.content") if raw is not None else ""
-        # With thinking off, an earlier reply keeps the empty think block it was
-        # generated after (the official template drops it). The prompt then
-        # starts with the tokens the engine already holds from that reply, so
-        # its prompt cache resumes after it instead of prefilling it again.
-        # QWEN36_KEEP_THINK=0 restores the official rendering.
-        if (role == "assistant" and not enable_thinking and THINK_OPEN not in text
-                and os.environ.get("QWEN36_KEEP_THINK", "1") != "0"):
-            text = "<think>\n\n</think>\n\n" + text
-        parts.append(f"<|im_start|>{role}\n{text}<|im_end|>\n")
+        roles.append(role)
+        texts.append(content_text(raw, f"messages.{index}.content").strip()
+                     if raw is not None else "")
+
+    parts = []
+    system_text = texts[0] if roles[0] == "system" else None
+    if tools:
+        block = _qwen38_tool_block(tools)
+        if system_text:
+            block += "\n\n" + system_text
+        parts.append(f"<|im_start|>system\n{block}<|im_end|>\n")
+    elif system_text is not None:
+        parts.append(f"<|im_start|>system\n{system_text}<|im_end|>\n")
+
+    # The last real user query: a user turn that is only a tool response does
+    # not count (the template's multi_step_tool scan).
+    last_query = None
+    for index in range(len(messages) - 1, -1, -1):
+        text = texts[index]
+        if roles[index] == "user" and not (text.startswith("<tool_response>")
+                                           and text.endswith("</tool_response>")):
+            last_query = index
+            break
+    if last_query is None:
+        raise APIError(400, "No user query found in messages.", "messages")
+
+    for index, message in enumerate(messages):
+        role, text = roles[index], texts[index]
+        if role == "system":
+            continue
+        if role == "user":
+            parts.append(f"<|im_start|>user\n{text}<|im_end|>\n")
+            continue
+        if role == "tool":
+            # Consecutive tool results share ONE user turn.
+            prev = roles[index - 1] if index > 0 else None
+            nxt = roles[index + 1] if index + 1 < len(roles) else None
+            if prev is not None and prev != "tool":
+                parts.append("<|im_start|>user")
+            parts.append(f"\n<tool_response>\n{text}\n</tool_response>")
+            if nxt != "tool":
+                parts.append("<|im_end|>\n")
+            continue
+        reasoning = message.get("reasoning_content")
+        if reasoning is not None and not isinstance(reasoning, str):
+            raise APIError(400, "`reasoning_content` must be a string.",
+                           f"messages.{index}.reasoning_content")
+        if reasoning is None:
+            reasoning = ""
+            if THINK_CLOSE in text:
+                reasoning = text.split(THINK_CLOSE)[0].rstrip("\n").split(THINK_OPEN)[-1].lstrip("\n")
+                text = text.split(THINK_CLOSE)[-1].lstrip("\n")
+        reasoning = reasoning.strip()
+        if preserve or index > last_query:
+            rendered = f"<think>\n{reasoning}\n</think>\n\n{text}"
+        else:
+            rendered = text
+        calls = message.get("tool_calls")
+        if calls:
+            if not isinstance(calls, list):
+                raise APIError(400, "`tool_calls` must be an array.",
+                               f"messages.{index}.tool_calls")
+            rendered += _qwen38_tool_calls(calls, bool(text.strip()), index)
+        parts.append(f"<|im_start|>assistant\n{rendered}<|im_end|>\n")
+
     parts.append("<|im_start|>assistant\n")
     parts.append("<think>\n" if enable_thinking else "<think>\n\n</think>\n\n")
     return "".join(parts)

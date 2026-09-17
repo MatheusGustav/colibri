@@ -3707,17 +3707,20 @@ static void pc_segment(Model *m, const int *ids, int from, int to, int record, i
     if (record) pc_record(m, ids, to, to_disk, 0, to_disk ? "system turn" : "history", to - from, t0);
 }
 
-/* After a no-think reply: feed what the model has not stepped yet (the last
- * sampled token when the length limit stopped it, then <|im_end|>) and record
- * prompt + reply + <|im_end|>. The server renders an earlier no-think reply
- * with its empty think block kept, so the next turn's prompt starts with
- * exactly these tokens and the reply is not prefilled again. `gen` tokens were
- * generated, of which the first `stepped` are already in the state. */
+/* After a reply: feed what the model has not stepped yet (the last sampled
+ * token when the length limit stopped it, then <|im_end|>) and record
+ * prompt + reply + <|im_end|>. The server renders earlier replies with their
+ * think block kept (Qwen's preserve_thinking), so the next turn's prompt
+ * starts with exactly these tokens and the reply is not prefilled again.
+ * `gen` tokens were generated, of which the first `stepped` are already in
+ * the state. Only for prompts that end in a think block (open or pre-closed),
+ * i.e. a chat generation prompt. */
 static void pc_record_reply(Model *m, const char *text, const int *ids, int np,
                             const int *gen_ids, int gen, int stepped, int im_end){
-    static const char nothink[] = "<think>\n\n</think>\n\n";
-    size_t tl = strlen(text), nl = sizeof(nothink) - 1;
-    if (!pc_enabled() || gen < 1 || im_end < 0 || tl < nl || strcmp(text + tl - nl, nothink)) return;
+    static const char nothink[] = "<think>\n\n</think>\n\n", think[] = "<think>\n";
+    size_t tl = strlen(text), nl = sizeof(nothink) - 1, ol = sizeof(think) - 1;
+    int chat = (tl >= nl && !strcmp(text + tl - nl, nothink)) || (tl >= ol && !strcmp(text + tl - ol, think));
+    if (!pc_enabled() || gen < 1 || im_end < 0 || !chat) return;
     int P = np + gen + 1;
     if (P > m->max_t) return;
     int *all = malloc((size_t)P * sizeof(int));

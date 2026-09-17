@@ -22,7 +22,7 @@ from openai_server import (APIError, APIHandler, APIServer, ClientCancelled,
                            generation_options, parse_tool_calls, parse_dsv4_tool_calls,
                            parse_arch_tool_calls, parse_k3_tool_calls, parse_qwen38_tool_calls,
                            read_engine_turn, render_chat, render_chat_kimi, render_chat_olmoe,
-                           render_chat_qwen38, render_chat_v4, _dsv4_tool_calls, serve,
+                           render_chat_qwen, render_chat_qwen38, render_chat_v4, _dsv4_tool_calls, serve,
                            split_thinking_reply,
                            stop_policy, tune_child_env)
 
@@ -172,6 +172,46 @@ class TemplateTest(unittest.TestCase):
         tool = {"type": "function", "function": {"name": "f", "description": "d"}}
         prompt = render_chat_qwen38([{"role": "user", "content": "Hi"}],
                                     tools=[tool], tool_choice="none")
+        self.assertNotIn("<tools>", prompt)
+
+    def test_qwen36_tools_and_preserved_thinking(self):
+        tool = {"type": "function", "function": {
+            "name": "weather", "description": "w",
+            "parameters": {"type": "object",
+                           "properties": {"city": {"type": "string"}}}}}
+        conversation = [
+            {"role": "system", "content": "Be brief."},
+            {"role": "user", "content": "Rome?"},
+            {"role": "assistant", "content": "", "reasoning_content": "look it up",
+             "tool_calls": [{"type": "function", "function": {
+                 "name": "weather", "arguments": "{\"city\": \"Rome\"}"}}]},
+            {"role": "tool", "content": "clear"},
+            {"role": "assistant", "content": "Clear."},
+            {"role": "user", "content": "thanks"},
+        ]
+        prompt = render_chat_qwen(conversation, tools=[tool])
+        # Same `# Tools` block as Qwen3.8; the user's system text comes last.
+        self.assertTrue(prompt.startswith(
+            "<|im_start|>system\n# Tools\n\nYou have access to the following functions:"))
+        self.assertIn("</IMPORTANT>\n\nBe brief.<|im_end|>", prompt)
+        # preserve_thinking is on by default: earlier replies keep their think
+        # block, so the prompt matches what the model generated.
+        self.assertIn("<|im_start|>assistant\n<think>\nlook it up\n</think>\n\n"
+                      "<tool_call>\n<function=weather>\n<parameter=city>\nRome\n"
+                      "</parameter>\n</function>\n</tool_call><|im_end|>", prompt)
+        self.assertIn("<|im_start|>assistant\n<think>\n\n</think>\n\nClear.<|im_end|>", prompt)
+        self.assertTrue(prompt.endswith("<|im_start|>assistant\n<think>\n\n</think>\n\n"))
+        # QWEN36_KEEP_THINK=0 is the template's default: think blocks only
+        # after the last user query.
+        with patch.dict(os.environ, {"QWEN36_KEEP_THINK": "0"}):
+            official = render_chat_qwen(conversation, enable_thinking=True, tools=[tool])
+        self.assertNotIn("look it up", official)
+        self.assertIn("<|im_start|>assistant\nClear.<|im_end|>", official)
+        self.assertTrue(official.endswith("<|im_start|>assistant\n<think>\n"))
+        with self.assertRaises(APIError):
+            render_chat_qwen([{"role": "tool", "content": "x"}])
+        prompt = render_chat_qwen([{"role": "user", "content": "Hi"}],
+                                  tools=[tool], tool_choice="none")
         self.assertNotIn("<tools>", prompt)
 
     def test_kimi_payload_preserves_utf8_lengths_and_turns(self):
