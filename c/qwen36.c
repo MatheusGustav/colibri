@@ -123,6 +123,9 @@ static int uclass(unsigned cp){
     if (cp>=0xFF10&&cp<=0xFF19) return U_N;
     if (cp>=0x0660&&cp<=0x0669) return U_N;
     if ((cp>=0x41&&cp<=0x5A)||(cp>=0x61&&cp<=0x7A)) return U_L;
+    if (cp==0xB2||cp==0xB3||cp==0xB9||(cp>=0xBC&&cp<=0xBE)) return U_N;   /* No: ² ³ ¹ ¼ ½ ¾ */
+    if (cp==0xAA||cp==0xB5||cp==0xBA) return U_L;                         /* ª µ º */
+    if (cp==0xD7||cp==0xF7) return U_P;                                   /* × ÷ are symbols */
     if (cp>=0x00C0&&cp<=0x024F) return U_L;
     if (cp>=0x0400&&cp<=0x04FF) return U_L;
     if (cp>=0x0600&&cp<=0x06FF) return U_L;
@@ -214,10 +217,20 @@ static int pretok_end(const char *s,int i,int n){
     if(uclass(c0)==U_N) return i+adv;
     { /* rule4: optional space + punctuation run (+ trailing newlines) */
         int k=i;
-        if(s[i]==' '&&i+1<n){ int a1; unsigned c1=utf8_decode(s,i+1,n,&a1); if(uclass(c1)!=U_W&&uclass(c1)!=U_L&&uclass(c1)!=U_N&&c1!='\r'&&c1!='\n'){ k=i+1; while(k<n){int a;unsigned cc=utf8_decode(s,k,n,&a); if(uclass(cc)!=U_W&&uclass(cc)!=U_L&&uclass(cc)!=U_N&&cc!='\r'&&cc!='\n')k+=a; else break;} while(k<n&&(s[k]=='\r'||s[k]=='\n'))k++; return k; } }
-        if(uclass(c0)!=U_W&&uclass(c0)!=U_L&&uclass(c0)!=U_N&&c0!='\r'&&c0!='\n'){ int k2=i; while(k2<n){int a;unsigned cc=utf8_decode(s,k2,n,&a); if(uclass(cc)!=U_W&&uclass(cc)!=U_L&&uclass(cc)!=U_N&&cc!='\r'&&cc!='\n')k2+=a; else break;} while(k2<n&&(s[k2]=='\r'||s[k2]=='\n'))k2++; return k2; }
+        if(s[i]==' '&&i+1<n){ int a1; unsigned c1=utf8_decode(s,i+1,n,&a1); if(uclass(c1)!=U_W&&uclass(c1)!=U_L&&uclass(c1)!=U_M&&uclass(c1)!=U_N&&c1!='\r'&&c1!='\n'){ k=i+1; while(k<n){int a;unsigned cc=utf8_decode(s,k,n,&a); if(uclass(cc)!=U_W&&uclass(cc)!=U_L&&uclass(cc)!=U_M&&uclass(cc)!=U_N&&cc!='\r'&&cc!='\n')k+=a; else break;} while(k<n&&(s[k]=='\r'||s[k]=='\n'))k++; return k; } }
+        if(uclass(c0)!=U_W&&uclass(c0)!=U_L&&uclass(c0)!=U_M&&uclass(c0)!=U_N&&c0!='\r'&&c0!='\n'){ int k2=i; while(k2<n){int a;unsigned cc=utf8_decode(s,k2,n,&a); if(uclass(cc)!=U_W&&uclass(cc)!=U_L&&uclass(cc)!=U_M&&uclass(cc)!=U_N&&cc!='\r'&&cc!='\n')k2+=a; else break;} while(k2<n&&(s[k2]=='\r'||s[k2]=='\n'))k2++; return k2; }
     }
-    if(uclass(c0)==U_W){ int k=i; while(k<n){int a;unsigned cc=utf8_decode(s,k,n,&a); if(uclass(cc)==U_W)k+=a; else break;} return k; }
+    if(uclass(c0)==U_W){
+        /* \s*[\r\n]+ : up to the last newline of the run;
+         * \s+(?!\S)  : else the run minus its last char when a non-space
+         *               follows (that char prefixes the next piece);
+         * \s+         : else the whole run (one char, or end of text) */
+        int k=i, last=0, nch=0, prev=i;
+        while(k<n){int a;unsigned cc=utf8_decode(s,k,n,&a); if(uclass(cc)!=U_W) break; prev=k; k+=a; nch++; if(cc=='\r'||cc=='\n') last=k;}
+        if(last) return last;
+        if(k<n && nch>=2) return prev;
+        return k;
+    }
     return i+adv;
 }
 static void bpe_piece(const char *piece,int len,int **ids,int *n,int *cap){
@@ -252,9 +265,16 @@ static void encode_text(const char *text,int **out_ids,int *out_n){
     while(i<tlen){
         int sid; int L=try_special(text,i,tlen,&sid);
         if(L>0){ push_id(&ids,&n,&cap,sid); i+=L; continue; }
-        int j=pretok_end(text,i,tlen); if(j<=i) j=i+utf8_adv(text,i);
-        bpe_piece(text+i,j-i,&ids,&n,&cap);
-        i=j;
+        /* Added tokens split the text before the regex runs (as in HF), so
+         * the pieces live in [i, lim): otherwise "?<|im_end|>" pre-tokenized
+         * as "?<|" + "im" + ..., and a lookahead saw past the segment. */
+        int lim=i+1; while(lim<tlen && try_special(text,lim,tlen,&sid)==0) lim++;
+        while(i<lim){
+            int j=pretok_end(text,i,lim); if(j<=i) j=i+utf8_adv(text,i);
+            if(j>lim) j=lim;
+            bpe_piece(text+i,j-i,&ids,&n,&cap);
+            i=j;
+        }
     }
     *out_ids=ids; *out_n=n;
 }
