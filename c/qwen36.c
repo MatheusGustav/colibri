@@ -734,6 +734,7 @@ static double tm_now(void){ struct timespec ts; clock_gettime(CLOCK_MONOTONIC,&t
 static int tm_on(void){ if(g_timers<0){ const char *e=getenv("COLI_TIMERS"); g_timers = (e && *e=='1'); } return g_timers; }
 double g_qt_iss=0, g_qt_cpu=0, g_qt_tak=0;   /* QTIER-Phasen (Decode) */
 static double g_grp_load=0, g_grp_comp=0;   /* grouped prefill MoE: fetch vs compute (ms) */
+static double g_route_kept=0, g_route_toks=0;   /* Q36_TOPP: experts kept per token-layer */
 static double g_dn_batch_proj=0, g_dn_batch_out=0;   /* batched prefill DeltaNet projections (ms) */
 static double g_rd_io=0, g_rd_unpack=0; static long g_rd_n=0;   /* expert loads: pread vs unpack (s, summed over threads) */
 double g_dn_sub[4];                           /* DN: proj, conv+split, l2n+rec, norm+out */
@@ -772,6 +773,8 @@ static void tm_report(void){
                 g_qt_iss/g_tm_dec_tokens, g_qt_cpu/g_tm_dec_tokens, g_qt_tak/g_tm_dec_tokens);
     fprintf(stderr,"[timers] prefill: %ld tokens  dn=%.0f attn=%.0f moe=%.0f(sh=%.0f rt=%.0f) head=%.0f ms\n",
             g_tm_pre_tokens,g_tm_pre[0],g_tm_pre[1],g_tm_pre[2],g_tm_pre[3],g_tm_pre[4],g_tm_pre[5]);
+    if(g_route_toks>0)
+        fprintf(stderr,"[timers]   Q36_TOPP: %.2f experts per token-layer\n",g_route_kept/g_route_toks);
     if(g_grp_load+g_grp_comp>0)
         fprintf(stderr,"[timers]   moe-grouped: load %.0f | compute %.0f ms\n",g_grp_load,g_grp_comp);
     if(g_rd_n>0)
@@ -2283,6 +2286,27 @@ static void qwen_shared_experts_cpu(Model *m, Layer *l, const float *x, int S,
  * k order. Q36_MOE_GROUP=0 restores the per-token path; Q36_MOE_CHUNK caps the
  * tokens per group pass (the row buffer is chunk*K*D floats). */
 static int moe_group_on(void){ static int v = -1; if (v < 0) { const char *e = getenv("Q36_MOE_GROUP"); v = !(e && *e == '0'); } return v; }
+/* Opt-in expert reduction (not exact). Q36_TOPK=k routes each token to at most
+ * k experts instead of the model's topk; Q36_TOPP=p then keeps, of those, the
+ * fewest whose renormalized router weights sum to >= p (never fewer than
+ * Q36_TOPP_MIN, default 2). The kept weights are renormalized again. The
+ * shared expert always runs. Unset: the model's topk, unchanged output. */
+static int route_k(const Cfg *c){
+    static int v = -1;
+    if (v < 0) { const char *e = getenv("Q36_TOPK"); v = (e && atoi(e) > 0) ? atoi(e) : 0; }
+    return (v > 0 && v < c->topk) ? v : c->topk;
+}
+static float route_p(void){
+    static float v = -1.f;
+    if (v < 0.f) { const char *e = getenv("Q36_TOPP"); v = e ? (float)atof(e) : 0.f; if (!(v > 0.f && v < 1.f)) v = 0.f; }
+    return v;
+}
+static int route_min(void){
+    static int v = 0;
+    if (!v) { const char *e = getenv("Q36_TOPP_MIN"); v = (e && atoi(e) > 0) ? atoi(e) : 2; }
+    return v;
+}
+
 static int moe_group_chunk(void){
     static int v = 0;
     if (!v) { const char *e = getenv("Q36_MOE_CHUNK"); v = (e && atoi(e) > 0) ? atoi(e) : 4096; }
@@ -2290,15 +2314,15 @@ static int moe_group_chunk(void){
 }
 static void moe_grouped_cpu(Model *m, int layer, const float *x, int S,
                             const int *idx, const float *val, float *out) {
-    Cfg *c = &m->c; int D = c->hidden, E = c->n_experts, K = c->topk, I = c->inter;
+    Cfg *c = &m->c; int D = c->hidden, E = c->n_experts, K = route_k(c), I = c->inter;
     int *start = calloc((size_t)E + 1, sizeof(int));
     int *rows = malloc((size_t)S * K * sizeof(int));
     int *fill = malloc((size_t)E * sizeof(int));
     float *res = falloc((int64_t)S * K * D);
     if (!start || !rows || !fill) { fprintf(stderr, "OOM moe_grouped_cpu\n"); exit(1); }
-    for (int r = 0; r < S * K; r++) start[idx[r] + 1]++;
+    for (int r = 0; r < S * K; r++) if (idx[r] >= 0) start[idx[r] + 1]++;
     for (int e = 0; e < E; e++) { start[e + 1] += start[e]; fill[e] = start[e]; }
-    for (int r = 0; r < S * K; r++) rows[fill[idx[r]]++] = r;
+    for (int r = 0; r < S * K; r++) if (idx[r] >= 0) rows[fill[idx[r]]++] = r;
     /* Experts are fetched B at a time from B threads (expert_get is safe to call
      * concurrently: it is what the PILOT worker does), then all of their rows
      * are computed together. B <= cap/2 keeps a finished batch member from being
@@ -2384,6 +2408,7 @@ static void moe_grouped_cpu(Model *m, int layer, const float *x, int S,
     for (int s = 0; s < S; s++) {
         float *os = out + (int64_t)s * D;
         for (int kk = 0; kk < K; kk++) {
+            if (idx[s * K + kk] < 0) continue;   /* dropped by Q36_TOPP */
             const float *hh = res + ((int64_t)s * K + kk) * D;
             float w = val[s * K + kk];
             for (int d = 0; d < D; d++) os[d] += w * hh[d];
@@ -2393,7 +2418,8 @@ static void moe_grouped_cpu(Model *m, int layer, const float *x, int S,
 }
 
 static void moe(Model *m, Layer *l, int layer, float *x, int S, float *out) {
-    Cfg *c = &m->c; int D = c->hidden, E = c->n_experts, K = c->topk, I = c->inter;
+    Cfg *c = &m->c; int D = c->hidden, E = c->n_experts, K = route_k(c), I = c->inter;
+    float topp = route_p(); int tmin = route_min();
     float *logits = falloc((int64_t)S*E);
     double _tr = tm_now();
     matmul_d(logits, x, l->gate, S, D, E);
@@ -2456,6 +2482,19 @@ static void moe(Model *m, Layer *l, int layer, float *x, int S, float *out) {
         }
         /* HF renormalizes the top-k router weights unconditionally */
         { float sm=0; for (int kk=0;kk<K;kk++) sm+=val[kk]; if (sm>0) for (int kk=0;kk<K;kk++) val[kk]/=sm; }
+        /* Q36_TOPP: val[] is in descending order, so the kept experts are a
+         * prefix of n; the rest are marked -1 and skipped below. */
+        int n = K;
+        if (topp > 0.f) {
+            float cum = 0.f; n = 0;
+            while (n < K && (n < tmin || cum < topp)) cum += val[n++];
+            if (n < K) {
+                float sm = 0.f; for (int kk = 0; kk < n; kk++) sm += val[kk];
+                if (sm > 0) for (int kk = 0; kk < n; kk++) val[kk] /= sm;
+                for (int kk = n; kk < K; kk++) { idx[kk] = -1; val[kk] = 0.f; }
+            }
+            if (tm_on()) g_route_kept += n, g_route_toks++;
+        }
         if (!m->hot_pinned && m->freq) {
             uint32_t *freq_l = m->freq + (int64_t)layer * E;
             for (int kk = 0; kk < K; kk++) if (idx[kk] >= 0) freq_l[idx[kk]]++;
@@ -2470,7 +2509,7 @@ static void moe(Model *m, Layer *l, int layer, float *x, int S, float *out) {
             /* CUDA expert tier: run the resident experts as async groups on
              * all devices, compute the misses on the CPU (overlapped), then
              * collect the GPU results. */
-            for (int kk = 0; kk < K; kk++) {
+            for (int kk = 0; kk < n; kk++) {
                 Slot *e; expert_get(m, layer, idx[kk], &e);
                 /* Offer whichever format the container actually packed. The old
                  * gate `if (e->g4)` never fired on an int8 container (g4 is
@@ -2480,9 +2519,9 @@ static void moe(Model *m, Layer *l, int layer, float *x, int S, float *out) {
                 tier_offer_slot(layer, idx[kk], e);
             }
             double _q0 = tm_now();
-            uint32_t qmask = qt_issue(layer, idx, K, xs);
+            uint32_t qmask = qt_issue(layer, idx, n, xs);
             double _q1 = tm_now();
-            for (int kk = 0; kk < K; kk++) {
+            for (int kk = 0; kk < n; kk++) {
                 if (qmask & (1u<<kk)) continue;
                 Slot *e; expert_get(m, layer, idx[kk], &e);
                 slot_ensure_int8(m, e);
@@ -2513,13 +2552,13 @@ static void moe(Model *m, Layer *l, int layer, float *x, int S, float *out) {
                 tm_add(S, 3, tm_now()-_ts2);
             }
             double _q2 = tm_now();
-            qt_take(qmask, val, K, out + (int64_t)s*D);
+            qt_take(qmask, val, n, out + (int64_t)s*D);
             if (tm_on() && S==1) {
                 extern double g_qt_iss, g_qt_cpu, g_qt_tak;
                 g_qt_iss += _q1-_q0; g_qt_cpu += _q2-_q1; g_qt_tak += tm_now()-_q2;
             }
         } else {
-            for (int kk = 0; kk < K; kk++) {
+            for (int kk = 0; kk < n; kk++) {
                 /* held: the PILOT worker could otherwise evict this slot and load
                  * another expert into it between the fetch and the GEMVs below
                  * (seen as run-to-run output drift with PILOT=1 at small caps) */
@@ -2923,7 +2962,7 @@ static void pilot_prefetch(Model *m, int lnext, const float *x, int S) {
         float max_logit = -1e30f; for (int e = 0; e < E; e++) if (blended[e] > max_logit) max_logit = blended[e];
         float *exps = falloc(E); float sum_exps = 0.f;
         for (int e = 0; e < E; e++) { exps[e] = expf(blended[e] - max_logit); sum_exps += exps[e]; }
-        float cum_sum = 0.f; int min_cand = c->topk; int max_cand = c->topk * g_wide;
+        float cum_sum = 0.f; int min_cand = route_k(c); int max_cand = min_cand * g_wide;
         if (max_cand < min_cand) max_cand = min_cand; if (max_cand > 128) max_cand = 128; if (max_cand > E) max_cand = E;
         for (int kk = 0; kk < max_cand; kk++) {
             int best = -1; float bv = -1.f;
@@ -3409,6 +3448,10 @@ static uint64_t pc_key(const Cfg *c, const int *ids, int P){
     int geo[] = { c->n_layers, c->hidden, c->vocab, c->kv_heads, c->k_head_dim,
                   c->dn_vheads, c->dn_kdim, c->dn_vdim, c->dn_conv_dim, c->dn_convk };
     PC_MIX(geo, sizeof(geo));
+    if (route_k(c) != c->topk || route_p() > 0.f) {   /* reduced routing: a different state */
+        float rt[] = { (float)route_k(c), route_p(), (float)route_min() };
+        PC_MIX(rt, sizeof(rt));
+    }
     PC_MIX(&P, sizeof(P));
     PC_MIX(ids, (size_t)P * sizeof(int));
     #undef PC_MIX
