@@ -3431,7 +3431,7 @@ static int pc_slots(void){
     static int v = 0;
     if (!v) {
         const char *e = getenv("Q36_PCACHE_SLOTS");
-        v = (e && atoi(e) > 0) ? atoi(e) : 2;
+        v = (e && atoi(e) > 0) ? atoi(e) : 3;   /* system turn, history, reply */
         if (v > Q36_PC_MAX_SLOTS) v = Q36_PC_MAX_SLOTS;
     }
     return v;
@@ -3649,15 +3649,13 @@ static PcSnap *pc_best(const int *ids, int np){
 }
 
 /* Prefill ids[from, to) and, when `record` is set, snapshot the state at `to`. */
-static void pc_segment(Model *m, const int *ids, int from, int to, int record, int to_disk){
-    double t0 = now_s();
-    float *lo = step(m, ids + from, to - from, from);
-    free(lo);
-    if (!record) return;
+static void pc_record(Model *m, const int *ids, int to, int to_disk, int reply, const char *what, int fed, double t0){
     /* A new history point supersedes the older points of the same
      * conversation (history snapshots that prefix it): free those first so the
      * LRU never evicts a system turn in their place. */
-    if (!to_disk)
+    /* A reply point does not supersede them: it is only reused when the
+     * client renders the reply the way the model generated it. */
+    if (!to_disk && !reply)
         for (int i = 0; i < pc_slots(); i++)
             if (g_pcs[i].valid && !g_pcs[i].sys && g_pcs[i].P < to &&
                 !memcmp(g_pcs[i].ids, ids, (size_t)g_pcs[i].P * sizeof(int)))
@@ -3667,8 +3665,38 @@ static void pc_segment(Model *m, const int *ids, int from, int to, int record, i
     pc_copy(m, s, 0);
     s->valid = 1; s->sys = to_disk; s->used = ++g_pc_clock;
     fprintf(stderr, "[pcache] recorded %d-token %s (prefilled %d in %.1f s)\n",
-            to, to_disk ? "system turn" : "history", to - from, now_s() - t0);
+            to, what, fed, now_s() - t0);
     if (to_disk) pc_save_disk(m, s, pc_key(&m->c, ids, to));
+}
+static void pc_segment(Model *m, const int *ids, int from, int to, int record, int to_disk){
+    double t0 = now_s();
+    float *lo = step(m, ids + from, to - from, from);
+    free(lo);
+    if (record) pc_record(m, ids, to, to_disk, 0, to_disk ? "system turn" : "history", to - from, t0);
+}
+
+/* After a no-think reply: feed what the model has not stepped yet (the last
+ * sampled token when the length limit stopped it, then <|im_end|>) and record
+ * prompt + reply + <|im_end|>. The server renders an earlier no-think reply
+ * with its empty think block kept, so the next turn's prompt starts with
+ * exactly these tokens and the reply is not prefilled again. `gen` tokens were
+ * generated, of which the first `stepped` are already in the state. */
+static void pc_record_reply(Model *m, const char *text, const int *ids, int np,
+                            const int *gen_ids, int gen, int stepped, int im_end){
+    static const char nothink[] = "<think>\n\n</think>\n\n";
+    size_t tl = strlen(text), nl = sizeof(nothink) - 1;
+    if (!pc_enabled() || gen < 1 || im_end < 0 || tl < nl || strcmp(text + tl - nl, nothink)) return;
+    int P = np + gen + 1;
+    if (P > m->max_t) return;
+    int *all = malloc((size_t)P * sizeof(int));
+    if (!all) return;
+    memcpy(all, ids, (size_t)np * sizeof(int));
+    memcpy(all + np, gen_ids, (size_t)gen * sizeof(int));
+    all[P - 1] = im_end;
+    double t0 = now_s();
+    free(step(m, all + np + stepped, P - np - stepped, np + stepped));
+    pc_record(m, all, P, 0, 1, "reply", P - np - stepped, t0);
+    free(all);
 }
 
 /* Prefill `ids` into a freshly reset model: resume from the longest cached
@@ -3705,6 +3733,7 @@ static void serve_one(Model *m, ServeReq *q){
     }
     printf("ACCEPT %s %d\n",q->id,np); fflush(stdout);
     m->max_t = np + q->max_tok;
+    if (m->max_t < QWEN36_ATTN_MAX_CTX) m->max_t++;   /* room for <|im_end|> after the reply */
     reset_recurrent(m); ensure_kv(m); m->kv_len = 0;
     /* Per-REQUEST state, not per-process: without this the server keeps the
      * first request's prefill flag and expert-collection set forever, so
@@ -3717,6 +3746,7 @@ static void serve_one(Model *m, ServeReq *q){
                (size_t)m->c.n_layers * m->c.n_experts * sizeof(float));
     float *lo = pc_prefill(m, q->payload, ids, np);
     int gen=0, limited=1, forwards=1;   /* il prefill e' il primo forward */
+    int *gen_ids = malloc((size_t)q->max_tok * sizeof(int)), stepped = 0;
     const double s_disk=m->t_disk, s_attn=tm_sum(0)+tm_sum(1), s_moe=tm_sum(2), s_head=tm_sum(5);
     int eos_ids[4]; int n_eos=serve_eos_ids(eos_ids,4);
     double t0=now_s();
@@ -3729,6 +3759,7 @@ static void serve_one(Model *m, ServeReq *q){
         unsigned char tmp[256]; int tn=0; decode_id_to_bytes(tk, tmp, &tn);
         unsigned char chunk[256]; int cn=0; utf8_drain(sbuf,&sbn,tmp,tn,chunk,&cn);
         if(cn>0) serve_data(q->id,(char*)chunk,cn);
+        if(gen_ids) gen_ids[gen]=tk;
         gen++;
         /* #1332: una guardata a stdin per token. Il costo e' una select con
          * timeout zero; il guadagno e' che il gateway smette di aspettare un
@@ -3737,17 +3768,17 @@ static void serve_one(Model *m, ServeReq *q){
             free(lo); lo=NULL;
             if(sbn>0) serve_data(q->id,(char*)sbuf,sbn);
             printf("ERROR %s CANCELLED\n",q->id); fflush(stdout);
-            free(ids);
+            free(ids); free(gen_ids);
             return;
         }
         /* The next logits are not needed after the final requested token.
          * serve_one() resets the recurrent/KV state for every request, so
          * stepping here would only run a full discarded decode pass. */
         if(s == q->max_tok - 1) break;
-        lo = step(m, &tk, 1, np+s); forwards++;
+        lo = step(m, &tk, 1, np+s); forwards++; stepped++;
     }
     if(sbn>0) serve_data(q->id,(char*)sbuf,sbn);   /* flush trailing partial UTF-8 */
-    free(lo); free(ids);
+    free(lo);
     double dt=now_s()-t0;
     hits_emit(m);
     {
@@ -3761,6 +3792,13 @@ static void serve_one(Model *m, ServeReq *q){
     printf("DONE %s STAT %d %.3f %.1f %.2f %d %d\n",q->id,gen,
            dt>0?gen/dt:0.0,0.0,rss_gb(),np,limited);
     fflush(stdout);
+    /* after DONE: the client already has its reply while this runs */
+    if (gen_ids) {
+        int im_end = -1;
+        for (int k = 0; k < g_nspecial; k++) if (!strcmp(g_sp_str[k], "<|im_end|>")) im_end = g_sp_id[k];
+        pc_record_reply(m, q->payload, ids, np, gen_ids, gen, stepped, im_end);
+    }
+    free(ids); free(gen_ids);
 }
 
 static void serve_loop(Model *m){

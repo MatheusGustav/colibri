@@ -1238,6 +1238,14 @@ def render_chat_qwen(messages, enable_thinking=False, reasoning_effort=None, too
             raise APIError(400, f"Unsupported role {role!r}.", f"messages.{index}.role")
         raw = message.get("content")
         text = content_text(raw, f"messages.{index}.content") if raw is not None else ""
+        # With thinking off, an earlier reply keeps the empty think block it was
+        # generated after (the official template drops it). The prompt then
+        # starts with the tokens the engine already holds from that reply, so
+        # its prompt cache resumes after it instead of prefilling it again.
+        # QWEN36_KEEP_THINK=0 restores the official rendering.
+        if (role == "assistant" and not enable_thinking and THINK_OPEN not in text
+                and os.environ.get("QWEN36_KEEP_THINK", "1") != "0"):
+            text = "<think>\n\n</think>\n\n" + text
         parts.append(f"<|im_start|>{role}\n{text}<|im_end|>\n")
     parts.append("<|im_start|>assistant\n")
     parts.append("<think>\n" if enable_thinking else "<think>\n\n</think>\n\n")
