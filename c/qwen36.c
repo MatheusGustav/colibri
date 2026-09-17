@@ -55,6 +55,7 @@ static int qwen36_max_ctx(void) {
 }
 #if defined(__APPLE__) || defined(__linux__) || defined(__FreeBSD__)
 #include <sys/resource.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #endif
 #include "serve_poll.h"       /* CANCEL a meta' turno (#1332) */
@@ -615,7 +616,7 @@ typedef struct {
 } Layer;
 
 /* ---------- LRU expert cache (int8 weights + per-row float scales) ---------- */
-typedef struct { int eid; int pinned; int is_int4; int8_t *g, *u, *d; uint8_t *g4, *u4, *d4; float *gs, *us, *ds; uint64_t used; } Slot;
+typedef struct { int eid; int pinned; int is_int4; int8_t *g, *u, *d; uint8_t *g4, *u4, *d4; float *gs, *us, *ds; uint64_t used; int busy; } Slot;   /* busy: holders computing with it; never evicted while > 0 */
 typedef struct {
     Slot *slots;
     int *slot_by_expert;                  /* expert id -> resident slot, -1 if absent */
@@ -732,6 +733,9 @@ static long g_tm_dec_tokens = 0, g_tm_pre_tokens = 0;
 static double tm_now(void){ struct timespec ts; clock_gettime(CLOCK_MONOTONIC,&ts); return ts.tv_sec*1e3 + ts.tv_nsec/1e6; }
 static int tm_on(void){ if(g_timers<0){ const char *e=getenv("COLI_TIMERS"); g_timers = (e && *e=='1'); } return g_timers; }
 double g_qt_iss=0, g_qt_cpu=0, g_qt_tak=0;   /* QTIER-Phasen (Decode) */
+static double g_grp_load=0, g_grp_comp=0;   /* grouped prefill MoE: fetch vs compute (ms) */
+static double g_dn_batch_proj=0, g_dn_batch_out=0;   /* batched prefill DeltaNet projections (ms) */
+static double g_rd_io=0, g_rd_unpack=0; static long g_rd_n=0;   /* expert loads: pread vs unpack (s, summed over threads) */
 double g_dn_sub[4];                           /* DN: proj, conv+split, l2n+rec, norm+out */
 double g_tm_step=0;                           /* step() total (decode) */
 static double g_tm_win_moe=0; static int g_tm_win_n=0;
@@ -768,6 +772,12 @@ static void tm_report(void){
                 g_qt_iss/g_tm_dec_tokens, g_qt_cpu/g_tm_dec_tokens, g_qt_tak/g_tm_dec_tokens);
     fprintf(stderr,"[timers] prefill: %ld tokens  dn=%.0f attn=%.0f moe=%.0f(sh=%.0f rt=%.0f) head=%.0f ms\n",
             g_tm_pre_tokens,g_tm_pre[0],g_tm_pre[1],g_tm_pre[2],g_tm_pre[3],g_tm_pre[4],g_tm_pre[5]);
+    if(g_grp_load+g_grp_comp>0)
+        fprintf(stderr,"[timers]   moe-grouped: load %.0f | compute %.0f ms\n",g_grp_load,g_grp_comp);
+    if(g_rd_n>0)
+        fprintf(stderr,"[timers]   expert loads: %ld | pread %.0f ms | unpack %.0f ms (summed over threads)\n",g_rd_n,g_rd_io*1e3,g_rd_unpack*1e3);
+    if(g_dn_batch_proj+g_dn_batch_out>0)
+        fprintf(stderr,"[timers]   dn-batched: in-proj %.0f | out-proj %.0f ms\n",g_dn_batch_proj,g_dn_batch_out);
 }
 static float *falloc(int64_t n) { float *p = malloc(n*sizeof(float)); if(!p){fprintf(stderr,"OOM %ld\n",(long)n);exit(1);} return p; }
 
@@ -800,7 +810,137 @@ static inline int32_t dot_i8_16(const int8_t *a, const int8_t *b) {
     return vaddvq_s32(acc);
 }
 #endif
+#if defined(__AVX512F__)
+/* Dense int8 GEMV rows [row, row+nr) for output o, nr <= 8, I % 32 == 0.
+ * Bit-identical to matmul_q's AVX2 loop: its accumulators a0|a1 are the two
+ * halves of A[r] and a2|a3 the two halves of B[r] (each lane gets the same
+ * fused products in the same order), and the reduction below is its exact
+ * add tree. One widen + one fmadd per 16 weights instead of two. */
+static inline void dense_q512_rows(float *y, const float *x, const int8_t *w, float scale,
+                                   int row, int nr, int I, int O, int o) {
+    __m512 A[8], B[8];
+    for (int r = 0; r < nr; r++) { A[r] = _mm512_setzero_ps(); B[r] = _mm512_setzero_ps(); }
+    for (int i = 0; i + 32 <= I; i += 32) {
+        __m512 w0 = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm_loadu_si128((const __m128i*)(w + i))));
+        __m512 w1 = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm_loadu_si128((const __m128i*)(w + i + 16))));
+        for (int r = 0; r < nr; r++) {
+            const float *xr = x + (int64_t)(row + r) * I;
+            A[r] = _mm512_fmadd_ps(_mm512_loadu_ps(xr + i),      w0, A[r]);
+            B[r] = _mm512_fmadd_ps(_mm512_loadu_ps(xr + i + 16), w1, B[r]);
+        }
+    }
+    for (int r = 0; r < nr; r++) {
+        __m256 a01 = _mm256_add_ps(_mm512_castps512_ps256(A[r]),
+                                   _mm256_castpd_ps(_mm512_extractf64x4_pd(_mm512_castps_pd(A[r]), 1)));
+        __m256 a23 = _mm256_add_ps(_mm512_castps512_ps256(B[r]),
+                                   _mm256_castpd_ps(_mm512_extractf64x4_pd(_mm512_castps_pd(B[r]), 1)));
+        __m256 a0 = _mm256_add_ps(a01, a23);
+        __m128 sm = _mm_add_ps(_mm256_castps256_ps128(a0), _mm256_extractf128_ps(a0,1));
+        sm = _mm_add_ps(sm, _mm_movehl_ps(sm,sm));
+        sm = _mm_add_ss(sm, _mm_shuffle_ps(sm,sm,1));
+        y[(int64_t)(row + r) * O + o] = _mm_cvtss_f32(sm) * scale;
+    }
+}
+#endif
+/* Set by step() while it prefills a long chunk: the VNNI kernels below only run
+ * then. Per-token decode measured >2x slower with them (quantizing the one
+ * activation row costs more than the int8 dot saves), and short prompts gain
+ * nothing, so both keep the exact float kernels. Q36_VNNI_MIN sets the chunk
+ * length (default 256 tokens). */
+static int g_vnni_active = 0;
+static int vnni_min_tokens(void){
+    static int v = 0;
+    if (!v) { const char *e = getenv("Q36_VNNI_MIN"); v = (e && atoi(e) > 0) ? atoi(e) : 256; }
+    return v;
+}
+#if defined(__AVX512VNNI__) && defined(__AVX512BW__)
+/* ---- Q36_VNNI=1: int8 x int8 GEMV (opt-in, NOT bit-exact) ----
+ * The float kernels widen every weight to a float and multiply it by a float
+ * activation. Here the activation row is quantized to int8 per 64-element
+ * block (symmetric, scale = max|x|/127), and each 64-weight group becomes one
+ * VPDPBUSD over |x| and sign-flipped weights -- an exact int32 dot -- times the
+ * two scales. The result differs from the float path by the activation
+ * rounding (as in llama.cpp's Q8 dot products), so it is off by default and
+ * the default path stays token-exact. Needs I % 64 == 0 (true for every
+ * Qwen3.6 matrix); other shapes keep the float kernels. */
+static int vnni_on(void){ static int v = -1; if (v < 0) { const char *e = getenv("Q36_VNNI"); v = (e && *e == '1'); } return v; }
+
+/* Quantize S rows of width I (I % 64 == 0): |q| bytes, sign bits per block,
+ * scale per block. */
+static void vnni_quant_rows(const float *x, int S, int I, uint8_t *ua, uint64_t *neg, float *sx) {
+    int nb = I / 64;
+    for (int r = 0; r < S; r++) {
+        const float *xr = x + (int64_t)r * I;
+        for (int b = 0; b < nb; b++) {
+            const float *xb = xr + (int64_t)b * 64;
+            __m512 m = _mm512_setzero_ps();
+            for (int k = 0; k < 64; k += 16) m = _mm512_max_ps(m, _mm512_abs_ps(_mm512_loadu_ps(xb + k)));
+            float am = _mm512_reduce_max_ps(m);
+            float sc = am > 1e-30f ? am / 127.f : 1.f, inv = 1.f / sc;
+            sx[(int64_t)r * nb + b] = sc;
+            uint64_t nm = 0;
+            uint8_t *ub = ua + (int64_t)r * I + (int64_t)b * 64;
+            __m512 vi = _mm512_set1_ps(inv);
+            for (int k = 0; k < 64; k += 16) {
+                __m512i qi = _mm512_cvtps_epi32(_mm512_mul_ps(_mm512_loadu_ps(xb + k), vi));
+                nm |= (uint64_t)_mm512_cmplt_epi32_mask(qi, _mm512_setzero_si512()) << k;
+                _mm_storeu_si128((__m128i *)(ub + k), _mm512_cvtepi32_epi8(_mm512_abs_epi32(qi)));
+            }
+            neg[(int64_t)r * nb + b] = nm;
+        }
+    }
+}
+
+/* y[S,O] from pre-quantized rows. gs == 64: per-group weight scales
+ * [O, I/64]; gs == 0: one weight scale per output row. */
+static void vnni_gemv_q(float *y, int S, const uint8_t *ua, const uint64_t *neg, const float *sx,
+                        const int8_t *q, const float *scale, int I, int O, int gs) {
+    int nb = I / 64;
+    #pragma omp parallel if((int64_t)O * S >= 256)
+    {
+        float *acc = malloc((size_t)S * sizeof(float));
+        if (!acc) { fprintf(stderr, "OOM vnni_gemv\n"); exit(1); }
+        #pragma omp for schedule(static)
+        for (int o = 0; o < O; o++) {
+            const int8_t *w = q + (int64_t)o * I;
+            for (int r = 0; r < S; r++) acc[r] = 0.f;
+            for (int b = 0; b < nb; b++) {
+                __m512i wv = _mm512_loadu_si512(w + (int64_t)b * 64);
+                float wsc = gs ? scale[(int64_t)o * nb + b] : 1.f;
+                for (int r = 0; r < S; r++) {
+                    int64_t rb = (int64_t)r * nb + b;
+                    __m512i ws = _mm512_mask_sub_epi8(wv, (__mmask64)neg[rb], _mm512_setzero_si512(), wv);
+                    __m512i d = _mm512_dpbusd_epi32(_mm512_setzero_si512(),
+                                    _mm512_loadu_si512(ua + (int64_t)r * I + (int64_t)b * 64), ws);
+                    acc[r] += (float)_mm512_reduce_add_epi32(d) * sx[rb] * wsc;
+                }
+            }
+            float osc = gs ? 1.f : scale[o];
+            for (int r = 0; r < S; r++) y[(int64_t)r * O + o] = acc[r] * osc;
+        }
+        free(acc);
+    }
+}
+
+static void vnni_gemv(float *y, const float *x, int S, const int8_t *q, const float *scale,
+                      int I, int O, int gs) {
+    int nb = I / 64;
+    uint8_t *ua = malloc((size_t)S * I);
+    uint64_t *neg = malloc((size_t)S * nb * sizeof(uint64_t));
+    float *sx = malloc((size_t)S * nb * sizeof(float));
+    if (!ua || !neg || !sx) { fprintf(stderr, "OOM vnni_gemv\n"); exit(1); }
+    vnni_quant_rows(x, S, I, ua, neg, sx);
+    vnni_gemv_q(y, S, ua, neg, sx, q, scale, I, O, gs);
+    free(ua); free(neg); free(sx);
+}
+#define VNNI_OK(I) (g_vnni_active && vnni_on() && !((I) & 63))
+#else
+#define VNNI_OK(I) 0
+static void vnni_gemv(float *y, const float *x, int S, const int8_t *q, const float *scale,
+                      int I, int O, int gs) { (void)y; (void)x; (void)S; (void)q; (void)scale; (void)I; (void)O; (void)gs; }
+#endif
 static void matmul_q(float *y, const float *x, const int8_t *q, const float *scale, int I, int O) {
+    if (VNNI_OK(I)) { vnni_gemv(y, x, 1, q, scale, I, O, 0); return; }
 #if defined(__ARM_NEON)
     /* IDOT is opt-in, not default-on: this path quantizes the ACTIVATIONS to
      * Q8_0 per 16-element block, which the scalar path does not, so the two are
@@ -826,6 +966,14 @@ static void matmul_q(float *y, const float *x, const int8_t *q, const float *sca
             for (int b = 0; b < nb; b++) acc += xs[b]*(float)dot_i8_16(xi+b*16, w+b*16);
             y[o] = acc * scale[o];
         }
+        return;
+    }
+#endif
+#if defined(__AVX512F__)
+    if (!(I & 31)) {
+        #pragma omp parallel for schedule(static) if(O >= 256)
+        for (int o = 0; o < O; o++)
+            dense_q512_rows(y, x, q + (int64_t)o * I, scale[o], 0, 1, I, O, o);
         return;
     }
 #endif
@@ -876,6 +1024,16 @@ static void matmul_q(float *y, const float *x, const int8_t *q, const float *sca
  * batching changes neither a float bit nor the decode path. */
 static void matmul_q_batch(float *y, const float *x, const int8_t *q,
                            const float *scale, int S, int I, int O) {
+    if (VNNI_OK(I)) { vnni_gemv(y, x, S, q, scale, I, O, 0); return; }
+#if defined(__AVX512F__)
+    if (!(I & 31)) {
+        #pragma omp parallel for schedule(static) if(O >= 256)
+        for (int o = 0; o < O; o++)
+            for (int row = 0; row < S; row += 8)
+                dense_q512_rows(y, x, q + (int64_t)o * I, scale[o], row, S - row < 8 ? S - row : 8, I, O, o);
+        return;
+    }
+#endif
 #if defined(__AVX2__) && defined(__FMA__)
     /* Every shipping Qwen3.6 dense input width is 32-aligned.  Keep unusual
      * checkpoint shapes on the literal historical kernel instead of trying
@@ -974,9 +1132,45 @@ static void tier_offer_slot(int layer, int eid, const Slot *s) {
         qt_note(layer, eid, (const uint8_t *)s->g, (const uint8_t *)s->u,
                 (const uint8_t *)s->d, s->gs, s->us, s->ds);
 }
+#if defined(__AVX512F__)
+/* One output of the grouped-int8 GEMV, AVX-512 (see matmul_q_gs). */
+static inline float q_gs512_row(const float *x, const int8_t *w, const float *sc, int I, int gs, int ng) {
+    float acc = 0.f;
+    for (int gi = 0; gi < ng; gi++) {
+        __m512 a = _mm512_setzero_ps();
+        int base = gi * gs, end = base + gs; if (end > I) end = I;
+        for (int i = base; i + 16 <= end; i += 16) {
+            __m512 wf = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm_loadu_si128((const __m128i*)(w + i))));
+            a = _mm512_fmadd_ps(_mm512_loadu_ps(x + i), wf, a);
+        }
+        __m256 a0 = _mm512_castps512_ps256(a);
+        __m256 a1 = _mm256_castpd_ps(_mm512_extractf64x4_pd(_mm512_castps_pd(a), 1));
+        a0 = _mm256_add_ps(a0, a1);
+        __m128 sm = _mm_add_ps(_mm256_castps256_ps128(a0), _mm256_extractf128_ps(a0,1));
+        sm = _mm_add_ps(sm, _mm_movehl_ps(sm,sm));
+        sm = _mm_add_ss(sm, _mm_shuffle_ps(sm,sm,1));
+        acc += _mm_cvtss_f32(sm) * sc[gi];
+    }
+    return acc;
+}
+#endif
 static void matmul_q_gs(float *y, const float *x, const int8_t *q, const float *scale,
                         int I, int O, int gs) {
+    if (gs == 64 && VNNI_OK(I)) { vnni_gemv(y, x, 1, q, scale, I, O, 64); return; }
     int ng = (I + gs - 1) / gs;
+#if defined(__AVX512F__)
+    /* Same arithmetic as the AVX2 kernel below, 16 lanes at once: lane k of the
+     * 512-bit accumulator receives exactly the fused products that lane k of a0
+     * (k < 8) or lane k-8 of a1 receives there, in the same order, and the
+     * reduction is the same sequence of adds -- so the result is bit-identical,
+     * with one widen + one fmadd per 16 weights instead of two of each. */
+    if ((gs & 31) == 0) {
+        #pragma omp parallel for schedule(static) if(O >= 256)
+        for (int o = 0; o < O; o++)
+            y[o] = q_gs512_row(x, q + (int64_t)o * I, scale + (int64_t)o * ng, I, gs, ng);
+        return;
+    }
+#endif
 #if defined(__AVX2__) && defined(__FMA__)
     if ((gs & 31) == 0) {
         #pragma omp parallel for schedule(static) if(O >= 256)
@@ -1021,6 +1215,69 @@ static void matmul_q_gs(float *y, const float *x, const int8_t *q, const float *
 static void matmul_qe(float *y, const float *x, const int8_t *q, const float *scale, int I, int O) {
     if (g_expert_gs) matmul_q_gs(y, x, q, scale, I, O, g_expert_gs);
     else matmul_q(y, x, q, scale, I, O);
+}
+
+/* Packed-int4 experts computed in place (Q36_Q4_DIRECT, CPU + AVX-512 + group
+ * scales). The int4 container used to be unpacked to int8 in every cache slot,
+ * doubling expert RAM; keeping the packed bytes halves it, so twice the slots
+ * fit in the same budget, and the load skips the unpack. Each 8 packed bytes
+ * are expanded in a register to the same 16 signed int8 values unpack_int4_to_int8
+ * writes (low nibble = element 2k, high = 2k+1), then take matmul_q_gs's AVX-512
+ * path unchanged -- identical weights, identical fused products, identical
+ * reduction, so the output is bit-identical to the int8 slot. */
+static int g_q4_direct = 0;
+#if defined(__AVX512F__)
+static void unpack_int4_to_int8(int8_t *out, const uint8_t *raw, int64_t n);
+static void matmul_q4_gs(float *y, const float *x, const uint8_t *p, const float *scale,
+                         int I, int O, int gs) {
+    int ng = (I + gs - 1) / gs;
+#if defined(__AVX512VNNI__) && defined(__AVX512BW__)
+    if (gs == 64 && VNNI_OK(I)) {
+        uint8_t ua[8192]; uint64_t neg[128]; float sx[128];
+        if (I <= 8192) {
+            vnni_quant_rows(x, 1, I, ua, neg, sx);
+            #pragma omp parallel if(O >= 256)
+            {
+                int8_t *row = malloc((size_t)I);
+                if (!row) { fprintf(stderr, "OOM matmul_q4_gs\n"); exit(1); }
+                #pragma omp for schedule(static)
+                for (int o = 0; o < O; o++) {
+                    unpack_int4_to_int8(row, p + (int64_t)o * (I / 2), I);
+                    vnni_gemv_q(y + o, 1, ua, neg, sx, row, scale + (int64_t)o * ng, I, 1, 64);
+                }
+                free(row);
+            }
+            return;
+        }
+    }
+#endif
+    /* Unpack one weight row at a time into a buffer that stays in L1, then run
+     * the int8 row kernel on it: same int8 values, same arithmetic. (Expanding
+     * nibbles inside the accumulate loop measured ~1.8x slower.) */
+    #pragma omp parallel if(O >= 256)
+    {
+        int8_t *row = malloc((size_t)I);
+        if (!row) { fprintf(stderr, "OOM matmul_q4_gs\n"); exit(1); }
+        #pragma omp for schedule(static)
+        for (int o = 0; o < O; o++) {
+            unpack_int4_to_int8(row, p + (int64_t)o * (I / 2), I);
+            y[o] = q_gs512_row(x, row, scale + (int64_t)o * ng, I, gs, ng);
+        }
+        free(row);
+    }
+}
+#endif
+
+/* One expert matrix of a slot (0 gate, 1 up, 2 down), packed or unpacked. */
+static void matmul_qe_slot(float *y, const float *x, const Slot *s, int which, int I, int O) {
+    const float *sc = which == 0 ? s->gs : which == 1 ? s->us : s->ds;
+#if defined(__AVX512F__)
+    if (g_q4_direct) {
+        matmul_q4_gs(y, x, which == 0 ? s->g4 : which == 1 ? s->u4 : s->d4, sc, I, O, g_expert_gs);
+        return;
+    }
+#endif
+    matmul_qe(y, x, which == 0 ? s->g : which == 1 ? s->u : s->d, sc, I, O);
 }
 
 /* ---- Dense int8: per-row quantized copies of the large f32 matrices.
@@ -1277,6 +1534,32 @@ static float *load_t_n(Model *m, const char *name, int64_t want) {
     return p;
 }
 
+/* Load-time memory (set by main before model_init; the segment/edge adapters
+ * leave both off). The dense set used to be expanded to f32 in full (7.2 GB for
+ * Qwen3.6) and only then quantized, so loading peaked at ~8.7 GB and a 12 GB
+ * laptop with a browser open was OOM-killed.
+ *   g_eager_i8:   quantize each matrix as soon as it is read and free its f32
+ *                 copy, so at most one f32 matrix exists at a time. The field
+ *                 then holds a unique sentinel allocation: matmul_d only compares
+ *                 the pointer against g_qdw[].w, never dereferences it, and a
+ *                 freed address could otherwise be handed to a later matrix.
+ *   g_embed_disk: keep the embedding table on disk and read the one row each
+ *                 token needs (st_read_slice_f32 converts exactly like the full
+ *                 load); saves vocab * hidden floats (2 GB) for good.
+ *                 Q36_EMBED_DISK=0 keeps it in RAM. */
+static int g_eager_i8 = 0, g_embed_disk = 0;
+static void qdw_take(float **field, int I, int O){
+    if (!g_eager_i8 || !*field) return;
+    int before = g_qdw_n;
+    qdw_register(*field, I, O);
+    if (g_qdw_n == before) return;          /* not registered: keep the f32 */
+    float *sentinel = malloc(sizeof(float));
+    if (!sentinel) { fprintf(stderr, "OOM qdw sentinel\n"); exit(1); }
+    free(*field);
+    *field = sentinel;
+    g_qdw[before].w = sentinel;
+}
+
 static void model_init_range(Model *m, const char *snap, int cap, int bits,
                              int layer_begin, int layer_end,
                              int load_boundaries, int allocate_state) {
@@ -1303,8 +1586,18 @@ static void model_init_range(Model *m, const char *snap, int cap, int bits,
     }
     double t0 = now_s();
     if (load_boundaries) {
-        m->embed      = load_t_n(m, "model.embed_tokens.weight", (int64_t)c->vocab * c->hidden);
+        if (g_embed_disk) {
+            int64_t ne = st_numel(&m->S, "model.embed_tokens.weight");
+            if (ne != (int64_t)c->vocab * c->hidden) {
+                fprintf(stderr, "model.embed_tokens.weight: %lld elements, config implies %lld -- refusing\n",
+                        (long long)ne, (long long)c->vocab * c->hidden); exit(1);
+            }
+            m->embed = NULL;                 /* rows are read per token in step() */
+        } else {
+            m->embed  = load_t_n(m, "model.embed_tokens.weight", (int64_t)c->vocab * c->hidden);
+        }
         m->lm_head    = load_t_n(m, "lm_head.weight", (int64_t)c->vocab * c->hidden);
+        qdw_take(&m->lm_head, c->hidden, c->vocab);
         m->final_norm = load_t_n(m, "model.norm.weight", c->hidden);
     }
     m->L = calloc((size_t)c->n_layers, sizeof(Layer));
@@ -1369,6 +1662,20 @@ static void model_init_range(Model *m, const char *snap, int cap, int bits,
             LD4(dn_out, "out_proj.weight",    (int64_t)c->hidden * vdim_tot);
             #undef LD4
         }
+        if (g_eager_i8) {   /* same matrices and shapes as main's dense-i8 pass */
+            int D2 = c->hidden;
+            qdw_take(&l->q, D2, c->q_heads * c->q_head_dim);
+            qdw_take(&l->k, D2, c->kv_heads * c->k_head_dim);
+            qdw_take(&l->v, D2, c->kv_heads * c->k_head_dim);
+            qdw_take(&l->o, c->o_in, D2);
+            qdw_take(&l->gate, D2, c->n_experts);
+            qdw_take(&l->sh_g, D2, c->shared_inter);
+            qdw_take(&l->sh_u, D2, c->shared_inter);
+            qdw_take(&l->sh_d, c->shared_inter, D2);
+            qdw_take(&l->dn_qkv, D2, c->dn_conv_dim);
+            qdw_take(&l->dn_z, D2, c->dn_vheads * c->dn_vdim);
+            qdw_take(&l->dn_out, c->dn_vheads * c->dn_vdim, D2);
+        }
     }
     m->cache = calloc((size_t)c->n_layers, sizeof(LCache));
     for (int i = layer_begin; i < layer_end; i++) {
@@ -1417,10 +1724,24 @@ static int64_t scale_count_gu(const Cfg *c){ return c->expert_gs ? (int64_t)c->i
 static int64_t scale_count_d (const Cfg *c){ return c->expert_gs ? (int64_t)c->hidden * ((c->inter  + c->expert_gs - 1) / c->expert_gs) : c->hidden; }
 
 static void slot_ensure_allocated(Model *m, Slot *s) {
-    if (s->g) return;
+    if (s->gs) return;   /* the scale block marks an allocated slot in both layouts */
     Cfg *c = &m->c;
     int64_t ng = (int64_t)c->inter * c->hidden;
     int64_t nd = (int64_t)c->hidden * c->inter;
+    if (g_q4_direct) {
+        /* one packed block [gate | up | down], nibbles as on disk */
+        uint8_t *p_block = malloc((size_t)((ng + ng + nd) / 2));
+        if (!p_block) { fprintf(stderr, "Error: OOM allocating slot weights\n"); exit(1); }
+        s->g = s->u = s->d = NULL;
+        float *s_block = falloc(2*scale_count_gu(c) + scale_count_d(c));
+        s->gs = s_block;
+        s->us = s_block + scale_count_gu(c);
+        s->ds = s_block + 2*scale_count_gu(c);
+        s->pinned = 0;
+        s->is_int4 = 1;
+        s->g4 = p_block; s->u4 = p_block + ng / 2; s->d4 = p_block + ng;
+        return;
+    }
     int8_t *w_block = malloc(ng + ng + nd);
     if (!w_block) { fprintf(stderr, "Error: OOM allocating slot weights\n"); exit(1); }
     s->g = w_block;
@@ -1515,7 +1836,15 @@ static void load_expert_merged(Model *m, int layer, int eid, Slot *s) {
        rest of the MoE path (matmul_q) is unchanged.  Nibble convention (must match
        c/tools/convert_qwen36.py pack_int4): LOW nibble = element 2k, HIGH nibble = 2k+1;
        each nibble is signed 4-bit (sign-extend if bit3 set). */
-    if (tw->nbytes == want_w / 2) {
+    if (tw->nbytes == want_w / 2 && g_q4_direct) {
+        double t0 = now_s();
+        st_read_raw(&m->S, nm, s->g4, 1);   /* packed block, no unpack */
+        s->is_int4 = 1;
+        #pragma omp atomic
+        g_rd_io += now_s() - t0;
+        #pragma omp atomic
+        g_rd_n++;
+    } else if (tw->nbytes == want_w / 2) {
         static int noted = 0;
         if (!noted) { fprintf(stderr, "[qwen36] int4 packed weights detected — unpacking to int8 in slot\n"); noted = 1; }
         uint8_t *raw = (uint8_t *)malloc((size_t)(want_w / 2));
@@ -1571,7 +1900,7 @@ static int container_layer_is_int4(Model *m, int layer) {
  * (~0.5 ms, no container access). Needed after the warmstart freed the int8
  * copies of VRAM-resident experts and one of them got LFRU-evicted. */
 static void slot_ensure_int8(Model *m, Slot *s) {
-    if (s->g || !s->g4) return;
+    if (g_q4_direct || s->g || !s->g4) return;
     Cfg *c = &m->c;
     int64_t ng = (int64_t)c->inter * c->hidden, nd = (int64_t)c->hidden * c->inter;
     int8_t *w = malloc((size_t)(ng + ng + nd));
@@ -1617,13 +1946,25 @@ static void ehit_mark(Model *m, int layer, int eid){
     }
     if(layer>=0&&layer<c->n_layers&&eid>=0&&eid<c->n_experts) ehit[layer][eid]=1;
 }
-static void expert_get(Model *m, int layer, int eid, Slot **out) {
+/* hold != 0: the returned slot is marked busy under the cache lock, so no other
+ * loader (a sibling fetch, the PILOT worker) can evict and overwrite it while the
+ * caller still computes with its weights; release with expert_release(). */
+static void expert_get_impl(Model *m, int layer, int eid, Slot **out, int hold);
+static void expert_get(Model *m, int layer, int eid, Slot **out) { expert_get_impl(m, layer, eid, out, 0); }
+static void expert_hold(Model *m, int layer, int eid, Slot **out) { expert_get_impl(m, layer, eid, out, 1); }
+static void expert_release(Slot *s) {
+    pthread_mutex_lock(&g_pilot_mx);
+    s->busy--;
+    pthread_mutex_unlock(&g_pilot_mx);
+}
+static void expert_get_impl(Model *m, int layer, int eid, Slot **out, int hold) {
     ehit_mark(m, layer, eid);   /* tocca solo m->ehit[layer][eid] */
     LCache *lc = &m->cache[layer];
     pthread_mutex_lock(&g_pilot_mx);
     Slot *hit = slot_indexed(m, layer, eid);
     if (hit) {
         m->hits++; hit->used = ++m->clock; *out = hit;
+        if (hold) hit->busy++;
         pthread_mutex_unlock(&g_pilot_mx); return;
     }
     m->miss++;
@@ -1633,13 +1974,13 @@ static void expert_get(Model *m, int layer, int eid, Slot **out) {
         /* LRU eviction — skip pinned and in-flight (eid==-1) slots */
         int lru = -1;
         for (int i = 0; i < lc->n; i++) {
-            if (lc->slots[i].pinned || lc->slots[i].eid < 0) continue;
+            if (lc->slots[i].pinned || lc->slots[i].eid < 0 || lc->slots[i].busy) continue;
             if (lru < 0 || lc->slots[i].used < lc->slots[lru].used) lru = i;
         }
         if (lru < 0) {
             /* All slots are pinned or in-flight; find the oldest non-in-flight
              * slot (may be pinned, but never one currently being loaded). */
-            for (int i = 0; i < lc->n; i++) { if (lc->slots[i].eid < 0) continue; if (lru < 0 || lc->slots[i].used < lc->slots[lru].used) lru = i; }
+            for (int i = 0; i < lc->n; i++) { if (lc->slots[i].eid < 0 || lc->slots[i].busy) continue; if (lru < 0 || lc->slots[i].used < lc->slots[lru].used) lru = i; }
         }
         while (lru < 0) {
             /* EVERY slot is in flight: each buffer is owned by an unlocked pread
@@ -1659,7 +2000,7 @@ static void expert_get(Model *m, int layer, int eid, Slot **out) {
             sleep_ms(1);
             pthread_mutex_lock(&g_pilot_mx);
             for (int i = 0; i < lc->n; i++) {
-                if (lc->slots[i].eid < 0) continue;
+                if (lc->slots[i].eid < 0 || lc->slots[i].busy) continue;
                 if (lru < 0 || lc->slots[i].used < lc->slots[lru].used) lru = i;
             }
         }
@@ -1673,6 +2014,7 @@ static void expert_get(Model *m, int layer, int eid, Slot **out) {
     pthread_mutex_lock(&g_pilot_mx);
     m->t_disk += t_read;        /* sotto lock: qui arrivano anche i thread del PILOT */
     cache_publish(m, layer, s, eid); s->pinned = m->is_pinned[layer * c->n_experts + eid]; s->used = ++m->clock;
+    if (hold) s->busy++;
     *out = s; pthread_mutex_unlock(&g_pilot_mx);
 }
 
@@ -1930,6 +2272,126 @@ static void qwen_shared_experts_cpu(Model *m, Layer *l, const float *x, int S,
 /* MoE: grouped top-k routing (+ optional router bias) + shared expert.
  * Mirrors HF Qwen3 MoE: softmax(gate), optional group-limited top-k, normalized
  * weights, sum routed experts, then add the un-gated shared expert. */
+/* Prefill MoE grouped by expert (CPU path). The per-token loop fetches K
+ * experts per token, so with a small cache a long prompt thrashes it: every
+ * token evicts what the previous one loaded (4.5k tokens: >18 min on a 12 GB
+ * laptop, ~90% of it in expert reads). Here each routed expert is fetched once
+ * per chunk and applied to all of its rows in parallel.
+ *
+ * Bit-exact with the per-token path: every (token, k) row goes through the same
+ * matmul_qe calls, and the weighted sum is added back per token in the original
+ * k order. Q36_MOE_GROUP=0 restores the per-token path; Q36_MOE_CHUNK caps the
+ * tokens per group pass (the row buffer is chunk*K*D floats). */
+static int moe_group_on(void){ static int v = -1; if (v < 0) { const char *e = getenv("Q36_MOE_GROUP"); v = !(e && *e == '0'); } return v; }
+static int moe_group_chunk(void){
+    static int v = 0;
+    if (!v) { const char *e = getenv("Q36_MOE_CHUNK"); v = (e && atoi(e) > 0) ? atoi(e) : 4096; }
+    return v;
+}
+static void moe_grouped_cpu(Model *m, int layer, const float *x, int S,
+                            const int *idx, const float *val, float *out) {
+    Cfg *c = &m->c; int D = c->hidden, E = c->n_experts, K = c->topk, I = c->inter;
+    int *start = calloc((size_t)E + 1, sizeof(int));
+    int *rows = malloc((size_t)S * K * sizeof(int));
+    int *fill = malloc((size_t)E * sizeof(int));
+    float *res = falloc((int64_t)S * K * D);
+    if (!start || !rows || !fill) { fprintf(stderr, "OOM moe_grouped_cpu\n"); exit(1); }
+    for (int r = 0; r < S * K; r++) start[idx[r] + 1]++;
+    for (int e = 0; e < E; e++) { start[e + 1] += start[e]; fill[e] = start[e]; }
+    for (int r = 0; r < S * K; r++) rows[fill[idx[r]]++] = r;
+    /* Experts are fetched B at a time from B threads (expert_get is safe to call
+     * concurrently: it is what the PILOT worker does), then all of their rows
+     * are computed together. B <= cap/2 keeps a finished batch member from being
+     * the LRU victim of a sibling still loading. */
+    int *elist = fill, ne = 0;   /* `fill` is spent: reuse it as the expert list */
+    /* Experts already in the cache go first: loading the others evicts the
+     * least recently used slots, which would otherwise throw away cached
+     * (e.g. warm-started) experts before this pass reaches them. The order
+     * only affects the cache; each row's result lands in its own place. */
+    pthread_mutex_lock(&g_pilot_mx);
+    for (int e = 0; e < E; e++) if (start[e + 1] > start[e] && slot_indexed(m, layer, e)) elist[ne++] = e;
+    pthread_mutex_unlock(&g_pilot_mx);
+    for (int e = 0; e < E; e++) if (start[e + 1] > start[e] && !slot_indexed(m, layer, e)) elist[ne++] = e;
+    int B = m->cache[layer].cap / 2;
+    const char *lt = getenv("Q36_LOAD_THREADS");
+    if (lt && atoi(lt) > 0 && atoi(lt) < B) B = atoi(lt);
+    if (B > 8) B = 8;
+    if (B < 1) B = 1;
+    Slot *bs[8];
+    int *rbi = malloc((size_t)S * K * sizeof(int));   /* batch row -> batch member */
+    int *brow = malloc((size_t)S * K * sizeof(int));  /* batch row -> row */
+    if (!rbi || !brow) { fprintf(stderr, "OOM moe_grouped_cpu\n"); exit(1); }
+    /* Packed-int4 slots: each batch member is unpacked once into a scratch
+     * block so its rows run on the plain int8 kernel (per-row unpacking inside
+     * the GEMV costs ~45% more compute when an expert serves many rows). */
+    int64_t nwt = 2 * (int64_t)I * D + (int64_t)D * I;
+    int8_t *ub = g_q4_direct ? malloc((size_t)(B * nwt)) : NULL;
+    if (g_q4_direct && !ub) { fprintf(stderr, "OOM moe_grouped_cpu\n"); exit(1); }
+    const int8_t *wg[8], *wu[8], *wd[8];
+    for (int b0 = 0; b0 < ne; b0 += B) {
+        int nb = ne - b0 < B ? ne - b0 : B;
+        double t0 = tm_on() ? tm_now() : 0;
+        #pragma omp parallel for num_threads(nb) schedule(static, 1)
+        for (int j = 0; j < nb; j++) {
+            expert_hold(m, layer, elist[b0 + j], &bs[j]);
+            slot_ensure_int8(m, bs[j]);
+        }
+        #pragma omp parallel for num_threads(nb) schedule(static, 1)
+        for (int j = 0; j < nb; j++) {
+            int nrows = start[elist[b0 + j] + 1] - start[elist[b0 + j]];
+            if (ub && nrows >= 2) {   /* a single row: the row-unpacking kernel is cheaper */
+                int8_t *blk = ub + (int64_t)j * nwt;
+                unpack_int4_to_int8(blk, bs[j]->g4, nwt);
+                wg[j] = blk; wu[j] = blk + (int64_t)I * D; wd[j] = blk + 2 * (int64_t)I * D;
+            } else if (ub) {
+                wg[j] = wu[j] = wd[j] = NULL;   /* packed slot, computed via matmul_qe_slot */
+            } else {
+                wg[j] = bs[j]->g; wu[j] = bs[j]->u; wd[j] = bs[j]->d;
+            }
+        }
+        double t1 = tm_on() ? tm_now() : 0;
+        /* All rows of the batch in one parallel loop, one row per task: rows per
+         * expert are few (~9 at 159 tokens), so coarser chunks leave threads
+         * idle. The per-row kernel is also the fastest per row (a block kernel
+         * that walks each weight group once for all rows measured slower). */
+        int nr = 0;
+        for (int j = 0; j < nb; j++)
+            for (int k = start[elist[b0 + j]]; k < start[elist[b0 + j] + 1]; k++) { brow[nr] = rows[k]; rbi[nr] = j; nr++; }
+        #pragma omp parallel
+        {
+            float *g = falloc(I), *u = falloc(I);
+            #pragma omp for schedule(dynamic, 1)
+            for (int k = 0; k < nr; k++) {
+                int r = brow[k], j = rbi[k]; const Slot *sl = bs[j];
+                const float *xs = x + (int64_t)(r / K) * D;
+                if (wg[j]) {
+                    matmul_qe(g, xs, wg[j], sl->gs, D, I);
+                    matmul_qe(u, xs, wu[j], sl->us, D, I);
+                } else {
+                    matmul_qe_slot(g, xs, sl, 0, D, I);
+                    matmul_qe_slot(u, xs, sl, 1, D, I);
+                }
+                for (int i = 0; i < I; i++) { float gv = g[i]; g[i] = (gv / (1.f + expf(-gv))) * u[i]; }
+                if (wg[j]) matmul_qe(res + (int64_t)r * D, g, wd[j], sl->ds, I, D);
+                else       matmul_qe_slot(res + (int64_t)r * D, g, sl, 2, I, D);
+            }
+            free(g); free(u);
+        }
+        for (int j = 0; j < nb; j++) expert_release(bs[j]);
+        if (tm_on()) { double t2 = tm_now(); g_grp_load += t1 - t0; g_grp_comp += t2 - t1; }
+    }
+    free(rbi); free(brow); free(ub);
+    for (int s = 0; s < S; s++) {
+        float *os = out + (int64_t)s * D;
+        for (int kk = 0; kk < K; kk++) {
+            const float *hh = res + ((int64_t)s * K + kk) * D;
+            float w = val[s * K + kk];
+            for (int d = 0; d < D; d++) os[d] += w * hh[d];
+        }
+    }
+    free(start); free(rows); free(fill); free(res);
+}
+
 static void moe(Model *m, Layer *l, int layer, float *x, int S, float *out) {
     Cfg *c = &m->c; int D = c->hidden, E = c->n_experts, K = c->topk, I = c->inter;
     float *logits = falloc((int64_t)S*E);
@@ -1943,6 +2405,12 @@ static void moe(Model *m, Layer *l, int layer, float *x, int S, float *out) {
     float *g = falloc(I), *u = falloc(I), *hh = falloc(D);
     float *sh = falloc(I), *shu = falloc(I), *shd = falloc(D);  /* shared expert scratch */
     int use_qt = qt_ready();
+    /* Prefill only: for decode (S == 1) a concurrent fetch of the layer's
+     * misses measured no faster -- the SSD's bandwidth is the limit there. */
+    int grouped = !use_qt && S > 1 && moe_group_on();
+    int *g_idx = grouped ? malloc((size_t)S * K * sizeof(int)) : NULL;
+    float *g_val = grouped ? falloc((int64_t)S * K) : NULL;
+    if (grouped && !g_idx) { fprintf(stderr, "OOM moe routing\n"); exit(1); }
     for (int s = 0; s < S; s++) {
         float *pr = logits + (int64_t)s*E;
         if (m->momentum_logits && m->pilot_smooth > 0.f) {
@@ -1992,6 +2460,11 @@ static void moe(Model *m, Layer *l, int layer, float *x, int S, float *out) {
             uint32_t *freq_l = m->freq + (int64_t)layer * E;
             for (int kk = 0; kk < K; kk++) if (idx[kk] >= 0) freq_l[idx[kk]]++;
         }
+        if (grouped) {
+            memcpy(g_idx + (int64_t)s*K, idx, (size_t)K * sizeof(int));
+            memcpy(g_val + (int64_t)s*K, val, (size_t)K * sizeof(float));
+            continue;
+        }
         const float *xs = x + (int64_t)s*D;
         if (use_qt) {
             /* CUDA expert tier: run the resident experts as async groups on
@@ -2013,10 +2486,10 @@ static void moe(Model *m, Layer *l, int layer, float *x, int S, float *out) {
                 if (qmask & (1u<<kk)) continue;
                 Slot *e; expert_get(m, layer, idx[kk], &e);
                 slot_ensure_int8(m, e);
-                matmul_qe(g, xs, e->g, e->gs, D, I);
-                matmul_qe(u, xs, e->u, e->us, D, I);
+                matmul_qe_slot(g, xs, e, 0, D, I);
+                matmul_qe_slot(u, xs, e, 1, D, I);
                 for (int i = 0; i < I; i++) { float gv = g[i]; g[i] = (gv / (1.f + expf(-gv))) * u[i]; }
-                matmul_qe(hh, g, e->d, e->ds, I, D);
+                matmul_qe_slot(hh, g, e, 2, I, D);
                 float w = val[kk]; float *os = out + (int64_t)s*D;
                 for (int d = 0; d < D; d++) os[d] += w * hh[d];
             }
@@ -2047,17 +2520,30 @@ static void moe(Model *m, Layer *l, int layer, float *x, int S, float *out) {
             }
         } else {
             for (int kk = 0; kk < K; kk++) {
-                Slot *e; expert_get(m, layer, idx[kk], &e);
+                /* held: the PILOT worker could otherwise evict this slot and load
+                 * another expert into it between the fetch and the GEMVs below
+                 * (seen as run-to-run output drift with PILOT=1 at small caps) */
+                Slot *e; expert_hold(m, layer, idx[kk], &e);
                 slot_ensure_int8(m, e);
-                matmul_qe(g, xs, e->g, e->gs, D, I);
-                matmul_qe(u, xs, e->u, e->us, D, I);
+                matmul_qe_slot(g, xs, e, 0, D, I);
+                matmul_qe_slot(u, xs, e, 1, D, I);
                 for (int i = 0; i < I; i++) { float gv = g[i]; g[i] = (gv / (1.f + expf(-gv))) * u[i]; }
-                matmul_qe(hh, g, e->d, e->ds, I, D);
+                matmul_qe_slot(hh, g, e, 2, I, D);
+                expert_release(e);
                 float w = val[kk];
                 float *os = out + (int64_t)s*D;
                 for (int d = 0; d < D; d++) os[d] += w * hh[d];
             }
         }
+    }
+    if (grouped) {
+        int ch = moe_group_chunk();
+        for (int s0 = 0; s0 < S; s0 += ch) {
+            int n = S - s0 < ch ? S - s0 : ch;
+            moe_grouped_cpu(m, layer, x + (int64_t)s0*D, n, g_idx + (int64_t)s0*K,
+                            g_val + (int64_t)s0*K, out + (int64_t)s0*D);
+        }
+        free(g_idx); free(g_val);
     }
     /* The CUDA tier keeps its per-token shared block above because it overlaps
      * resident GPU experts.  CPU prefill instead traverses each shared matrix
@@ -2078,9 +2564,29 @@ static void moe(Model *m, Layer *l, int layer, float *x, int S, float *out) {
  *   split conv_out -> q_in/k_in/v_in; repeat_interleave q,k by rep; l2norm
  *   (q scaled by 1/sqrt(kdim)); recurrence S[h]*=exp(g); kv=k@S; delta=(v-kv)*beta;
  *   S+=k (x) delta; out=q@S; per-head Gated RMSNorm (plain weight) -> out_proj. */
+static int dn_batch_on(void){ static int v = -1; if (v < 0) { const char *e = getenv("Q36_DN_BATCH"); v = !(e && *e == '0'); } return v; }
+static int dn_batch_chunk(void){
+    static int v = 0;
+    if (!v) { const char *e = getenv("Q36_DN_CHUNK"); v = (e && atoi(e) > 0) ? atoi(e) : 512; }
+    return v;
+}
 static void deltanet(Model *m, Layer *l, int layer, float *x, int S, int pos_base, float *out) {
-    (void)pos_base;
     Cfg *c = &m->c;
+    /* Prefill: the input projections (qkv, z, b, a) and out_proj of every token
+     * run as one multi-row matmul over the whole chunk (matmul_d's batch kernel
+     * is bit-identical to its per-row path); only the conv ring and the
+     * recurrence, which carry state from token to token, stay sequential.
+     * Chunks of Q36_DN_CHUNK tokens bound the buffers; the state carries across
+     * chunks exactly as it does across step() calls. Q36_DN_BATCH=0 disables. */
+    int batch = S > 1 && !qt_ready() && dn_batch_on();
+    if (batch && S > dn_batch_chunk()) {
+        int ch = dn_batch_chunk();
+        for (int s0 = 0; s0 < S; s0 += ch) {
+            int n = S - s0 < ch ? S - s0 : ch;
+            deltanet(m, l, layer, x + (int64_t)s0 * c->hidden, n, pos_base + s0, out + (int64_t)s0 * c->hidden);
+        }
+        return;
+    }
     int vh = c->dn_vheads, vk = c->dn_kheads, kdim = c->dn_kdim, vdim = c->dn_vdim;
     int convk = c->dn_convk, conv_dim = c->dn_conv_dim;
     int rep = vh / vk;
@@ -2107,6 +2613,19 @@ static void deltanet(Model *m, Layer *l, int layer, float *x, int S, int pos_bas
     float *kv = falloc(vdim);
     float *delta = falloc(vdim);
 
+    float *QKV = NULL, *Z = NULL, *B = NULL, *A = NULL, *OUTR = NULL;
+    if (batch) {
+        QKV = falloc((int64_t)S * conv_dim); Z = falloc((int64_t)S * value_dim);
+        B = falloc((int64_t)S * vh); A = falloc((int64_t)S * vh);
+        OUTR = falloc((int64_t)S * value_dim);
+        double _p0 = tm_now();
+        matmul_d(QKV, x, l->dn_qkv, S, H, conv_dim);
+        matmul_d(Z,   x, l->dn_z,   S, H, value_dim);
+        matmul(B, x, l->dn_b, S, H, vh);
+        matmul(A, x, l->dn_a, S, H, vh);
+        if (tm_on()) g_dn_batch_proj += tm_now() - _p0;
+    }
+
     float *rec = m->DN_rec[layer];      /* [vh*kdim*vdim] */
     float *ring = m->DN_conv[layer];    /* [conv_dim*(convk-1)] */
 
@@ -2114,6 +2633,12 @@ static void deltanet(Model *m, Layer *l, int layer, float *x, int S, int pos_bas
         const float *xs = x + (int64_t)s * H;
         extern double g_dn_sub[4];
         double _d0 = tm_now();
+        float *qkv_s = qkv, *z_s = z, *b_s = b, *a_s = a, *outr_s = outr;
+        if (batch) {
+            qkv_s = QKV + (int64_t)s * conv_dim; z_s = Z + (int64_t)s * value_dim;
+            b_s = B + (int64_t)s * vh; a_s = A + (int64_t)s * vh;
+            outr_s = OUTR + (int64_t)s * value_dim;
+        } else {
         /* projections (single-token matmuls). One fused GEMV when this layer's
          * dnproj is placed on a GPU, the two CPU matmuls otherwise. */
         if (!qt_dnproj_matmul(layer, qkvz, xs, H, conv_dim + value_dim)) {
@@ -2122,10 +2647,11 @@ static void deltanet(Model *m, Layer *l, int layer, float *x, int S, int pos_bas
         }
         matmul(b,   xs, l->dn_b,   1, H, vh);
         matmul(a,   xs, l->dn_a,   1, H, vh);
+        }
         if (tm_on() && S==1){ double t=tm_now(); g_dn_sub[0]+=t-_d0; _d0=t; }
         for (int h = 0; h < vh; h++) {
-            beta[h] = 1.f / (1.f + expf(-b[h]));
-            gg[h] = -expf(l->dn_alog[h]) * softplus_f(a[h] + l->dn_dtbias[h]);
+            beta[h] = 1.f / (1.f + expf(-b_s[h]));
+            gg[h] = -expf(l->dn_alog[h]) * softplus_f(a_s[h] + l->dn_dtbias[h]);
         }
         /* causal depthwise conv1d (groups=conv_dim, kernel=convk) with carried ring
          * (serial: ~33k FLOP, an OpenMP fork/join would cost more) */
@@ -2134,14 +2660,14 @@ static void deltanet(Model *m, Layer *l, int layer, float *x, int S, int pos_bas
             const float *rg = ring + (int64_t)cc * (convk - 1);
             float acc = 0.f;
             for (int kk = 0; kk < convk - 1; kk++) acc += w[kk] * rg[kk];
-            acc += w[convk - 1] * qkv[cc];
+            acc += w[convk - 1] * qkv_s[cc];
             conv_out[cc] = acc / (1.f + expf(-acc));   /* silu */
         }
         /* advance ring: drop oldest, append current token's qkv */
         for (int cc = 0; cc < conv_dim; cc++) {
             float *rg = ring + (int64_t)cc * (convk - 1);
             for (int kk = 0; kk < convk - 2; kk++) rg[kk] = rg[kk + 1];
-            rg[convk - 2] = qkv[cc];
+            rg[convk - 2] = qkv_s[cc];
         }
         if (tm_on() && S==1){ double t=tm_now(); g_dn_sub[1]+=t-_d0; _d0=t; }
         /* split into query/key (key_dim_tot each) + value (value_dim) */
@@ -2207,33 +2733,39 @@ static void deltanet(Model *m, Layer *l, int layer, float *x, int S, int pos_bas
         #pragma omp parallel for schedule(static)
         for (int h = 0; h < vh; h++) {
             const float *o = outv + (int64_t)h * vdim;
-            const float *zr = z + (int64_t)h * vdim;
+            const float *zr = z_s + (int64_t)h * vdim;
             const float *w = l->dn_norm;
             double ms = 0; for (int d = 0; d < vdim; d++) ms += (double)o[d] * o[d];
             float r = 1.f / sqrtf((float)(ms / vdim) + c->eps);
             for (int d = 0; d < vdim; d++) {
                 float val = o[d] * r * w[d];
-                outr[(int64_t)h * vdim + d] = val * zr[d] / (1.f + expf(-zr[d]));
+                outr_s[(int64_t)h * vdim + d] = val * zr[d] / (1.f + expf(-zr[d]));
             }
         }
-        matmul_d(out + (int64_t)s * H, outr, l->dn_out, 1, value_dim, H);
+        if (!batch) matmul_d(out + (int64_t)s * H, outr, l->dn_out, 1, value_dim, H);
         if (tm_on() && S==1){ g_dn_sub[3]+=tm_now()-_d0; }
-        if (layer == 0 && s == 0 && getenv("DN_DBG")) {
+        if (layer == 0 && s == 0 && !batch && getenv("DN_DBG")) {
             FILE *dbg = fopen(getenv("DN_DBG"), "wb");
             if (dbg) {
                 fwrite(conv_out, sizeof(float), conv_dim, dbg);
                 fwrite(q, sizeof(float), (int64_t)vh * kdim, dbg);
                 fwrite(outv, sizeof(float), value_dim, dbg);
-                fwrite(z, sizeof(float), value_dim, dbg);
-                fwrite(outr, sizeof(float), value_dim, dbg);
+                fwrite(z_s, sizeof(float), value_dim, dbg);
+                fwrite(outr_s, sizeof(float), value_dim, dbg);
                 fwrite(out + (int64_t)s * H, sizeof(float), H, dbg);
-                fwrite(b, sizeof(float), vh, dbg);
-                fwrite(a, sizeof(float), vh, dbg);
+                fwrite(b_s, sizeof(float), vh, dbg);
+                fwrite(a_s, sizeof(float), vh, dbg);
                 fwrite(beta, sizeof(float), vh, dbg);
                 fwrite(gg, sizeof(float), vh, dbg);
                 fclose(dbg);
             }
         }
+    }
+    if (batch) {
+        double _o0 = tm_now();
+        matmul_d(out, OUTR, l->dn_out, S, value_dim, H);
+        if (tm_on()) g_dn_batch_out += tm_now() - _o0;
+        free(QKV); free(Z); free(B); free(A); free(OUTR);
     }
     free(qkvz);   /* qkv and z are regions of this one allocation */
     free(b); free(a); free(beta); free(gg);
@@ -2299,9 +2831,13 @@ static float *step(Model *m, const int *ids, int S, int pos_base) {
                     ids[s], c->vocab - 1);
             exit(1);
         }
-        memcpy(x + (int64_t)s*D, m->embed + (int64_t)ids[s]*D, D*sizeof(float));
+        if (m->embed) memcpy(x + (int64_t)s*D, m->embed + (int64_t)ids[s]*D, D*sizeof(float));
+        else st_read_slice_f32(&m->S, "model.embed_tokens.weight", (int64_t)ids[s]*D, D, x + (int64_t)s*D, 0);
     }
+    int vnni_prev = g_vnni_active;
+    g_vnni_active = S >= vnni_min_tokens();
     layers_forward_range(m, x, S, pos_base, 0, c->n_layers, 1, lf);
+    g_vnni_active = vnni_prev;
     m->token_count += S; m->freq_token_count += S;
     if (!m->hot_pinned && m->hot_n > 0 && m->freq_token_count >= m->warmup_tokens) pin_hot_experts(m);
     m->kv_len = pos_base + S;
@@ -2335,7 +2871,7 @@ static void pilot_realload(Model *m, int layer, int eid) {
     if (lc->n < lc->cap) { s = &lc->slots[lc->n++]; slot_ensure_allocated(m, s); }
     else {
         int lru = -1;
-        for (int i = 0; i < lc->n; i++) { if (lc->slots[i].pinned || lc->slots[i].eid < 0) continue; if (lru < 0 || lc->slots[i].used < lc->slots[lru].used) lru = i; }
+        for (int i = 0; i < lc->n; i++) { if (lc->slots[i].pinned || lc->slots[i].eid < 0 || lc->slots[i].busy) continue; if (lru < 0 || lc->slots[i].used < lc->slots[lru].used) lru = i; }
         if (lru < 0) { m->is_queued[layer*c->n_experts+eid]=0; pthread_mutex_unlock(&g_pilot_mx); return; }
         s = &lc->slots[lru]; s->pinned = 0;
     }
@@ -2697,6 +3233,425 @@ static void hits_emit(Model *m){
 }
 static double tm_sum(int idx){ return (g_tm_dec[idx]+g_tm_pre[idx])/1e3; }   /* ms -> s */
 
+/* ===================== routing hot-store across sessions ===================== *
+ * The expert cache used to start empty in every process, so the first turns
+ * paid a disk read for every routed expert. The engine now keeps a per-model
+ * usage score (routed-token counts, older sessions decayed) on disk, and at
+ * startup fills each layer's cache with that layer's top experts, least used
+ * first so the LRU evicts those first. Only cache contents change; routing and
+ * arithmetic do not. Q36_HOT=0 disables it; Q36_HOT_DIR overrides the
+ * directory (default $XDG_CACHE_HOME or ~/.cache, then colibri/qwen36-hot). */
+#define Q36_HOT_MAGIC "Q36HOT1"
+#define Q36_HOT_DECAY 0.7f
+static float *g_hot_base = NULL;   /* decayed scores from earlier sessions */
+static char g_hot_path[2048];
+
+static int hot_enabled(void){ const char *e = getenv("Q36_HOT"); return !(e && *e == '0'); }
+
+static int hot_make_path(const Model *m, const char *snap){
+    char dir[1800];
+    const char *d = getenv("Q36_HOT_DIR"), *xdg = getenv("XDG_CACHE_HOME"), *home = getenv("HOME");
+    if (d && *d) snprintf(dir, sizeof dir, "%s", d);
+    else if (xdg && *xdg) snprintf(dir, sizeof dir, "%s/colibri/qwen36-hot", xdg);
+    else if (home && *home) snprintf(dir, sizeof dir, "%s/.cache/colibri/qwen36-hot", home);
+    else return 0;
+    for (char *q = dir + 1; ; q++) {
+        char ch = *q;
+        if (ch == '/' || ch == 0) {
+            *q = 0;
+#ifdef _WIN32
+            _mkdir(dir);
+#else
+            mkdir(dir, 0755);
+#endif
+            *q = ch;
+        }
+        if (!ch) break;
+    }
+    uint64_t h = 1469598103934665603ULL;
+    for (const char *c = snap; *c; c++) { h ^= (unsigned char)*c; h *= 1099511628211ULL; }
+    int geo[] = { m->c.n_layers, m->c.n_experts, m->c.hidden, m->c.inter };
+    for (size_t i = 0; i < sizeof geo; i++) { h ^= ((unsigned char *)geo)[i]; h *= 1099511628211ULL; }
+    snprintf(g_hot_path, sizeof g_hot_path, "%s/%016llx.bin", dir, (unsigned long long)h);
+    return 1;
+}
+
+static void hot_save(const Model *m){
+    if (!g_hot_base || !m->freq || !g_hot_path[0]) return;
+    int L = m->c.n_layers, E = m->c.n_experts;
+    char tmp[2100]; snprintf(tmp, sizeof tmp, "%s.tmp", g_hot_path);
+    FILE *f = fopen(tmp, "wb");
+    if (!f) return;
+    int32_t hdr[2] = { L, E };
+    int ok = fwrite(Q36_HOT_MAGIC, 1, 8, f) == 8 && fwrite(hdr, sizeof hdr, 1, f) == 1;
+    for (int64_t i = 0; ok && i < (int64_t)L * E; i++) {
+        float v = g_hot_base[i] + (float)m->freq[i];
+        ok = fwrite(&v, sizeof v, 1, f) == 1;
+    }
+    if (fclose(f) != 0) ok = 0;
+    if (!ok || rename(tmp, g_hot_path) != 0) remove(tmp);
+}
+
+static Model *g_hot_model = NULL;
+static void hot_save_atexit(void){ if (g_hot_model) hot_save(g_hot_model); }
+
+typedef struct { float v; int e; } HotRank;
+static int hot_rank_asc(const void *a, const void *b){
+    float x = ((const HotRank *)a)->v, y = ((const HotRank *)b)->v;
+    return x < y ? -1 : x > y ? 1 : 0;
+}
+
+/* Load the scores (if any) and warm every layer's cache with its top `cap`
+ * experts. Must run before the first token and before the PILOT worker. */
+static void hot_start(Model *m, const char *snap){
+    int L = m->c.n_layers, E = m->c.n_experts;
+    if (!hot_enabled() || !m->freq || !hot_make_path(m, snap)) return;
+    g_hot_base = calloc((size_t)L * E, sizeof(float));
+    if (!g_hot_base) return;
+    g_hot_model = m;
+    atexit(hot_save_atexit);
+    FILE *f = fopen(g_hot_path, "rb");
+    if (!f) { fprintf(stderr, "[hot] no usage history yet (%s)\n", g_hot_path); return; }
+    char mg[8]; int32_t hdr[2];
+    int ok = fread(mg, 1, 8, f) == 8 && !memcmp(mg, Q36_HOT_MAGIC, 8) &&
+             fread(hdr, sizeof hdr, 1, f) == 1 && hdr[0] == L && hdr[1] == E &&
+             fread(g_hot_base, sizeof(float), (size_t)L * E, f) == (size_t)L * E;
+    fclose(f);
+    if (!ok) { memset(g_hot_base, 0, (size_t)L * E * sizeof(float)); fprintf(stderr, "[hot] ignoring unreadable %s\n", g_hot_path); return; }
+    for (int64_t i = 0; i < (int64_t)L * E; i++) g_hot_base[i] *= Q36_HOT_DECAY;
+
+    double t0 = now_s();
+    HotRank *rk = malloc((size_t)E * sizeof(HotRank));
+    int *list = malloc((size_t)E * sizeof(int));
+    if (!rk || !list) { free(rk); free(list); return; }
+    int warmed = 0;
+    for (int l = 0; l < L; l++) {
+        int n = 0;
+        for (int e = 0; e < E; e++) if (g_hot_base[(int64_t)l * E + e] > 0) rk[n++] = (HotRank){ g_hot_base[(int64_t)l * E + e], e };
+        qsort(rk, (size_t)n, sizeof(HotRank), hot_rank_asc);
+        int cap = m->cache[l].cap, first = n > cap ? n - cap : 0;
+        int cnt = 0;
+        for (int i = first; i < n; i++) list[cnt++] = rk[i].e;   /* least used first */
+        /* small ordered batches so the most used end up most recently used */
+        for (int b0 = 0; b0 < cnt; b0 += 4) {
+            int nb = cnt - b0 < 4 ? cnt - b0 : 4;
+            #pragma omp parallel for num_threads(nb) schedule(static, 1)
+            for (int j = 0; j < nb; j++) { Slot *sl; expert_get(m, l, list[b0 + j], &sl); }
+        }
+        warmed += cnt;
+    }
+    free(rk); free(list);
+    m->hits = m->miss = 0;
+    if (m->ehit) for (int l = 0; l < L; l++) memset(m->ehit[l], 0, (size_t)E);
+    fprintf(stderr, "[hot] warmed %d experts from usage history in %.1f s\n", warmed, now_s() - t0);
+}
+
+/* ===================== prompt prefix cache ===================== *
+ * Agent and chat clients resend the whole conversation on every request, and on
+ * a disk-streaming CPU host prefilling it dominates the turn (4.5k tokens took
+ * >18 min on a 12 GB laptop). The state after a prefix is small -- DeltaNet
+ * layers carry a fixed-size recurrent state, attention layers carry P rows of
+ * KV -- so it is snapshotted and restored when a later prompt starts with the
+ * same tokens. Two boundaries are recorded per request:
+ *
+ *   - the end of the system turn (instructions + tool catalog): kept in memory
+ *     and on disk, so it survives restarts;
+ *   - the end of the last complete turn before the generation header: kept in
+ *     memory only. The next request of the same conversation starts with
+ *     exactly these tokens (the history grows by the assistant reply and the
+ *     new user turn), so only those are prefilled.
+ *
+ * The reply itself is not reused: the gateway re-renders a past assistant turn
+ * differently from the generation prompt, so the tokens do not line up. The
+ * DeltaNet recurrence cannot be rewound, which is why the cache holds
+ * snapshots at boundaries rather than trimming the live state.
+ *
+ * Exactness: DeltaNet steps token by token and attention is causal, so
+ * prefilling [0,P) then [P,np) computes the same state as one pass over
+ * [0,np). The router EMA and `seen` only steer prefetch and residency.
+ *
+ * Q36_PCACHE=0 disables it; Q36_PCACHE_SLOTS (default 2) bounds the snapshots
+ * held in memory (each is ~66 MB of DeltaNet state plus ~41 KB of KV per
+ * token); Q36_PCACHE_DIR overrides the directory of the system-turn files
+ * (default $XDG_CACHE_HOME or ~/.cache, then colibri/qwen36-prefix). */
+#define Q36_PC_MAGIC "Q36PCv1"
+#define Q36_PC_MIN_TOKENS 32
+#define Q36_PC_MAX_SLOTS 8
+static const char *g_pc_snap = NULL;   /* model directory, part of the disk key */
+typedef struct {
+    int valid, P, sys; uint64_t used;   /* sys: a system-turn snapshot */
+    int *ids;                /* [P] tokens the state was computed from */
+    float **K, **V;          /* [layer][kv_heads * P * kvd], attention layers */
+    float **rec, **conv;     /* [layer] DeltaNet state copies */
+} PcSnap;
+static PcSnap g_pcs[Q36_PC_MAX_SLOTS];
+static uint64_t g_pc_clock = 0;
+
+static int pc_enabled(void){ const char *e = getenv("Q36_PCACHE"); return !(e && *e == '0'); }
+static int pc_slots(void){
+    static int v = 0;
+    if (!v) {
+        const char *e = getenv("Q36_PCACHE_SLOTS");
+        v = (e && atoi(e) > 0) ? atoi(e) : 2;
+        if (v > Q36_PC_MAX_SLOTS) v = Q36_PC_MAX_SLOTS;
+    }
+    return v;
+}
+static size_t pc_rec_cells(const Cfg *c){ return (size_t)c->dn_vheads * c->dn_kdim * c->dn_vdim; }
+static size_t pc_conv_cells(const Cfg *c){ return (size_t)c->dn_conv_dim * (c->dn_convk - 1); }
+
+static uint64_t pc_key(const Cfg *c, const int *ids, int P){
+    uint64_t h = 1469598103934665603ULL;
+    #define PC_MIX(ptr, len) do { const unsigned char *b_ = (const unsigned char *)(ptr); \
+        for (size_t i_ = 0; i_ < (size_t)(len); i_++) { h ^= b_[i_]; h *= 1099511628211ULL; } } while (0)
+    PC_MIX(Q36_PC_MAGIC, sizeof(Q36_PC_MAGIC));
+    if (g_pc_snap) PC_MIX(g_pc_snap, strlen(g_pc_snap));
+    int geo[] = { c->n_layers, c->hidden, c->vocab, c->kv_heads, c->k_head_dim,
+                  c->dn_vheads, c->dn_kdim, c->dn_vdim, c->dn_conv_dim, c->dn_convk };
+    PC_MIX(geo, sizeof(geo));
+    PC_MIX(&P, sizeof(P));
+    PC_MIX(ids, (size_t)P * sizeof(int));
+    #undef PC_MIX
+    return h;
+}
+
+/* Token count of text[0, len), or 0 unless it is at least the minimum size,
+ * shorter than the prompt, and tokenizes to exactly the prompt's first tokens
+ * (a split that changed the tokenization would be a different prompt). */
+static int pc_prefix_tokens(const char *text, size_t len, const int *ids, int np){
+    char *prefix = malloc(len + 1);
+    if (!prefix) return 0;
+    memcpy(prefix, text, len); prefix[len] = 0;
+    int *pids = NULL, pn = 0;
+    encode_text(prefix, &pids, &pn);
+    free(prefix);
+    int ok = pn >= Q36_PC_MIN_TOKENS && pn < np && !memcmp(pids, ids, (size_t)pn * sizeof(int));
+    free(pids);
+    return ok ? pn : 0;
+}
+
+/* End of the system turn, in tokens (0 if none). */
+static int pc_system_boundary(const char *text, const int *ids, int np){
+    static const char open_tag[] = "<|im_start|>system\n", close_tag[] = "<|im_end|>\n";
+    if (strncmp(text, open_tag, sizeof(open_tag) - 1)) return 0;
+    const char *end = strstr(text, close_tag);
+    if (!end) return 0;
+    return pc_prefix_tokens(text, (size_t)(end - text) + sizeof(close_tag) - 1, ids, np);
+}
+
+/* End of the last complete turn, i.e. the start of the final assistant header
+ * that opens the generation (0 if the prompt has no such header). */
+static int pc_history_boundary(const char *text, const int *ids, int np){
+    static const char hdr[] = "<|im_start|>assistant\n";
+    const char *last = NULL;
+    for (const char *p = strstr(text, hdr); p; p = strstr(p + 1, hdr)) last = p;
+    if (!last || last == text) return 0;
+    /* only a trailing header opens the generation: nothing but an optional
+     * think block may follow it */
+    const char *tail = last + sizeof(hdr) - 1;
+    if (*tail && strncmp(tail, "<think>", 7)) return 0;
+    return pc_prefix_tokens(text, (size_t)(last - text), ids, np);
+}
+
+static void pc_free(Model *m, PcSnap *s){
+    if (s->K) {
+        for (int i = 0; i < m->c.n_layers; i++){
+            free(s->K[i]); free(s->V[i]); free(s->rec[i]); free(s->conv[i]);
+        }
+    }
+    free(s->K); free(s->V); free(s->rec); free(s->conv); free(s->ids);
+    memset(s, 0, sizeof *s);
+}
+
+/* A free slot, or the least recently used one, allocated for P tokens. */
+static PcSnap *pc_alloc(Model *m, const int *ids, int P){
+    Cfg *c = &m->c; int L = c->n_layers;
+    PcSnap *s = NULL;
+    for (int i = 0; i < pc_slots(); i++) {
+        if (!g_pcs[i].valid) { s = &g_pcs[i]; break; }
+        if (!s || g_pcs[i].used < s->used) s = &g_pcs[i];
+    }
+    pc_free(m, s);
+    s->K = calloc((size_t)L, sizeof(float*)); s->V = calloc((size_t)L, sizeof(float*));
+    s->rec = calloc((size_t)L, sizeof(float*)); s->conv = calloc((size_t)L, sizeof(float*));
+    s->ids = malloc((size_t)P * sizeof(int));
+    if (!s->K || !s->V || !s->rec || !s->conv || !s->ids) { pc_free(m, s); return NULL; }
+    size_t kv = (size_t)c->kv_heads * P * c->k_head_dim * sizeof(float);
+    for (int i = 0; i < L; i++){
+        if (c->is_attn[i]){
+            s->K[i] = malloc(kv); s->V[i] = malloc(kv);
+            if (!s->K[i] || !s->V[i]) { pc_free(m, s); return NULL; }
+        } else {
+            s->rec[i] = malloc(pc_rec_cells(c) * sizeof(float));
+            s->conv[i] = malloc(pc_conv_cells(c) * sizeof(float));
+            if (!s->rec[i] || !s->conv[i]) { pc_free(m, s); return NULL; }
+        }
+    }
+    memcpy(s->ids, ids, (size_t)P * sizeof(int));
+    s->P = P;
+    return s;
+}
+
+/* Model state (positions [0,P)) -> snapshot, or back. KV rows are laid out with
+ * the current request's max_t as stride, so they are copied range by range. */
+static void pc_copy(Model *m, PcSnap *s, int to_model){
+    Cfg *c = &m->c; int P = s->P, kvd = c->k_head_dim;
+    for (int i = 0; i < c->n_layers; i++){
+        if (c->is_attn[i]){
+            for (int h = 0; h < c->kv_heads; h++){
+                float *mk = m->K[i] + (int64_t)h * m->max_t * kvd, *mv = m->V[i] + (int64_t)h * m->max_t * kvd;
+                float *ck = s->K[i] + (int64_t)h * P * kvd,        *cv = s->V[i] + (int64_t)h * P * kvd;
+                size_t n = (size_t)P * kvd * sizeof(float);
+                if (to_model) { memcpy(mk, ck, n); memcpy(mv, cv, n); }
+                else          { memcpy(ck, mk, n); memcpy(cv, mv, n); }
+            }
+        } else if (to_model) {
+            memcpy(m->DN_rec[i], s->rec[i], pc_rec_cells(c) * sizeof(float));
+            memcpy(m->DN_conv[i], s->conv[i], pc_conv_cells(c) * sizeof(float));
+        } else {
+            memcpy(s->rec[i], m->DN_rec[i], pc_rec_cells(c) * sizeof(float));
+            memcpy(s->conv[i], m->DN_conv[i], pc_conv_cells(c) * sizeof(float));
+        }
+    }
+}
+
+static int pc_path(char *out, size_t cap, uint64_t key, int make_dirs){
+    char dir[1800];
+    const char *d = getenv("Q36_PCACHE_DIR"), *xdg = getenv("XDG_CACHE_HOME"), *home = getenv("HOME");
+    if (d && *d) snprintf(dir, sizeof dir, "%s", d);
+    else if (xdg && *xdg) snprintf(dir, sizeof dir, "%s/colibri/qwen36-prefix", xdg);
+    else if (home && *home) snprintf(dir, sizeof dir, "%s/.cache/colibri/qwen36-prefix", home);
+    else return 0;
+    if (make_dirs) {
+        for (char *p = dir + 1; ; p++) {
+            char ch = *p;
+            if (ch == '/' || ch == 0) {
+                *p = 0;
+#ifdef _WIN32
+                _mkdir(dir);
+#else
+                mkdir(dir, 0755);
+#endif
+                *p = ch;
+            }
+            if (!ch) break;
+        }
+    }
+    snprintf(out, cap, "%s/%016llx.bin", dir, (unsigned long long)key);
+    return 1;
+}
+
+typedef struct { char magic[8]; uint64_t key; int32_t P, n_layers, kv_heads, kvd; uint64_t rec, conv; } PcHeader;
+
+static void pc_save_disk(Model *m, const PcSnap *s, uint64_t key){
+    char path[2048], tmp[2100];
+    if (!pc_path(path, sizeof path, key, 1)) return;
+    snprintf(tmp, sizeof tmp, "%s.tmp", path);
+    FILE *f = fopen(tmp, "wb");
+    if (!f) { fprintf(stderr, "[pcache] cannot write %s\n", tmp); return; }
+    Cfg *c = &m->c; int P = s->P;
+    PcHeader hd; memset(&hd, 0, sizeof hd); memcpy(hd.magic, Q36_PC_MAGIC, 8);
+    hd.key = key; hd.P = P; hd.n_layers = c->n_layers; hd.kv_heads = c->kv_heads;
+    hd.kvd = c->k_head_dim; hd.rec = pc_rec_cells(c); hd.conv = pc_conv_cells(c);
+    int ok = fwrite(&hd, sizeof hd, 1, f) == 1;
+    size_t kv = (size_t)c->kv_heads * P * c->k_head_dim;
+    for (int i = 0; ok && i < c->n_layers; i++){
+        if (c->is_attn[i]) ok = fwrite(s->K[i], sizeof(float), kv, f) == kv && fwrite(s->V[i], sizeof(float), kv, f) == kv;
+        else ok = fwrite(s->rec[i], sizeof(float), hd.rec, f) == hd.rec && fwrite(s->conv[i], sizeof(float), hd.conv, f) == hd.conv;
+    }
+    if (fclose(f) != 0) ok = 0;
+    if (ok && rename(tmp, path) == 0) fprintf(stderr, "[pcache] saved %d-token system turn to %s\n", P, path);
+    else { remove(tmp); fprintf(stderr, "[pcache] failed to save %s\n", path); }
+}
+
+static PcSnap *pc_load_disk(Model *m, const int *ids, int P){
+    char path[2048];
+    uint64_t key = pc_key(&m->c, ids, P);
+    if (!pc_path(path, sizeof path, key, 0)) return NULL;
+    FILE *f = fopen(path, "rb");
+    if (!f) return NULL;
+    Cfg *c = &m->c; PcHeader hd;
+    int ok = fread(&hd, sizeof hd, 1, f) == 1 && !memcmp(hd.magic, Q36_PC_MAGIC, 8) &&
+             hd.key == key && hd.P == P && hd.n_layers == c->n_layers && hd.kv_heads == c->kv_heads &&
+             hd.kvd == c->k_head_dim && hd.rec == pc_rec_cells(c) && hd.conv == pc_conv_cells(c);
+    PcSnap *s = ok ? pc_alloc(m, ids, P) : NULL;
+    ok = s != NULL;
+    size_t kv = (size_t)c->kv_heads * P * c->k_head_dim;
+    for (int i = 0; ok && i < c->n_layers; i++){
+        if (c->is_attn[i]) ok = fread(s->K[i], sizeof(float), kv, f) == kv && fread(s->V[i], sizeof(float), kv, f) == kv;
+        else ok = fread(s->rec[i], sizeof(float), hd.rec, f) == hd.rec && fread(s->conv[i], sizeof(float), hd.conv, f) == hd.conv;
+    }
+    if (ok) ok = fgetc(f) == EOF;   /* trailing bytes mean a different layout */
+    fclose(f);
+    if (!ok) {
+        if (s) pc_free(m, s);
+        fprintf(stderr, "[pcache] ignoring unreadable %s\n", path);
+        return NULL;
+    }
+    s->valid = 1; s->sys = 1; s->used = ++g_pc_clock;
+    fprintf(stderr, "[pcache] loaded %d-token system turn from %s\n", P, path);
+    return s;
+}
+
+/* The longest snapshot in memory whose tokens start the prompt (and leave at
+ * least one token to prefill). */
+static PcSnap *pc_best(const int *ids, int np){
+    PcSnap *best = NULL;
+    for (int i = 0; i < pc_slots(); i++) {
+        PcSnap *s = &g_pcs[i];
+        if (!s->valid || s->P >= np || (best && s->P <= best->P)) continue;
+        if (!memcmp(s->ids, ids, (size_t)s->P * sizeof(int))) best = s;
+    }
+    return best;
+}
+
+/* Prefill ids[from, to) and, when `record` is set, snapshot the state at `to`. */
+static void pc_segment(Model *m, const int *ids, int from, int to, int record, int to_disk){
+    double t0 = now_s();
+    float *lo = step(m, ids + from, to - from, from);
+    free(lo);
+    if (!record) return;
+    /* A new history point supersedes the older points of the same
+     * conversation (history snapshots that prefix it): free those first so the
+     * LRU never evicts a system turn in their place. */
+    if (!to_disk)
+        for (int i = 0; i < pc_slots(); i++)
+            if (g_pcs[i].valid && !g_pcs[i].sys && g_pcs[i].P < to &&
+                !memcmp(g_pcs[i].ids, ids, (size_t)g_pcs[i].P * sizeof(int)))
+                pc_free(m, &g_pcs[i]);
+    PcSnap *s = pc_alloc(m, ids, to);
+    if (!s) return;
+    pc_copy(m, s, 0);
+    s->valid = 1; s->sys = to_disk; s->used = ++g_pc_clock;
+    fprintf(stderr, "[pcache] recorded %d-token %s (prefilled %d in %.1f s)\n",
+            to, to_disk ? "system turn" : "history", to - from, now_s() - t0);
+    if (to_disk) pc_save_disk(m, s, pc_key(&m->c, ids, to));
+}
+
+/* Prefill `ids` into a freshly reset model: resume from the longest cached
+ * prefix, then record the system-turn and history boundaries it passes.
+ * Returns the logits after the last prompt token. */
+static float *pc_prefill(Model *m, const char *text, const int *ids, int np){
+    if (!pc_enabled()) return step(m, ids, np, 0);
+    int B_sys = pc_system_boundary(text, ids, np);
+    int B_his = pc_history_boundary(text, ids, np);
+    int from = 0;
+    PcSnap *hit = pc_best(ids, np);
+    if ((!hit || hit->P < B_sys) && B_sys) {
+        PcSnap *d = pc_load_disk(m, ids, B_sys);   /* a system turn saved by an earlier process */
+        if (d) hit = d;
+    }
+    if (hit) {
+        pc_copy(m, hit, 1);
+        hit->used = ++g_pc_clock;
+        from = hit->P;
+        fprintf(stderr, "[pcache] hit: reused %d of %d prompt tokens\n", from, np);
+    }
+    if (B_sys > from) { pc_segment(m, ids, from, B_sys, 1, 1); from = B_sys; }
+    if (B_his > from) { pc_segment(m, ids, from, B_his, 1, 0); from = B_his; }
+    return step(m, ids + from, np - from, from);
+}
+
 static void serve_one(Model *m, ServeReq *q){
     int *ids=NULL, np=0;
     encode_text(q->payload, &ids, &np);          /* payload is raw prompt text; qwen36 adds no BOS */
@@ -2717,7 +3672,7 @@ static void serve_one(Model *m, ServeReq *q){
     if (m->momentum_logits)
         memset(m->momentum_logits, 0,
                (size_t)m->c.n_layers * m->c.n_experts * sizeof(float));
-    float *lo = step(m, ids, np, 0);
+    float *lo = pc_prefill(m, q->payload, ids, np);
     int gen=0, limited=1, forwards=1;   /* il prefill e' il primo forward */
     const double s_disk=m->t_disk, s_attn=tm_sum(0)+tm_sum(1), s_moe=tm_sum(2), s_head=tm_sum(5);
     int eos_ids[4]; int n_eos=serve_eos_ids(eos_ids,4);
@@ -2759,6 +3714,7 @@ static void serve_one(Model *m, ServeReq *q){
                (unsigned long long)forwards);   /* contati, non dedotti: l'ultimo token non ne fa uno */
         fflush(stdout);
     }
+    hot_save(m);
     printf("DONE %s STAT %d %.3f %.1f %.2f %d %d\n",q->id,gen,
            dt>0?gen/dt:0.0,0.0,rss_gb(),np,limited);
     fflush(stdout);
@@ -2931,15 +3887,33 @@ int main(int argc, char **argv) {
      * it -- ASan: stack-use-after-return, READ of size 8, in a worker thread,
      * with the run's tokens already correct (#1262). Static storage outlives
      * every thread, so the pointer the worker holds stays valid. */
+    g_eager_i8 = dense_i8_on() && !getenv("COLI_KEEP_F32");
+    { const char *e = getenv("Q36_EMBED_DISK"); g_embed_disk = !(e && *e == '0'); }
     static Model m; model_init(&m, snap, cap, bits);
+    g_pc_snap = snap;
     g_expert_gs = m.c.expert_gs;
     if (g_expert_gs) fprintf(stderr, "[qwen36] group-scaled experts: gs=%d\n", g_expert_gs);
     fprintf(stderr, "resident weights loaded in %.1fs | RSS after load: %.2f GB\n", m.dense_load_s, rss_gb());
+    if (g_eager_i8)
+        fprintf(stderr, "[dense-i8] %d matrices quantized while loading%s\n", g_qdw_n,
+                g_embed_disk ? "; embedding rows read from disk" : "");
     /* quantize the large dense matrices to int8 (COLI_DENSE_I8=0 disables) */
-    if (dense_i8_on()) {
+    if (dense_i8_on() && !g_eager_i8) {
         double tq = now_s();
         Cfg *qc = &m.c; int D2 = qc->hidden;
         int q_out = qc->q_heads * qc->q_head_dim, kv_out = qc->kv_heads * qc->k_head_dim;
+        /* Free each layer's f32 originals as soon as that layer is quantized,
+         * so the peak is f32 + one layer of int8 instead of f32 + all int8
+         * (a 12 GB host was OOM-killed here). The pointers stay valid as
+         * lookup keys: they are compared, never dereferenced. */
+        int keep_f32 = getenv("COLI_KEEP_F32") != NULL, freed_upto = 0;
+        double freed = 0;
+        #define QDW_FREE_NEW() do { \
+            for (; freed_upto < g_qdw_n; freed_upto++) { \
+                if (keep_f32) continue; \
+                freed += (double)g_qdw[freed_upto].I * g_qdw[freed_upto].O * sizeof(float); \
+                free((void*)g_qdw[freed_upto].w); \
+            } } while (0)
         for (int i = 0; i < qc->n_layers; i++) {
             Layer *l = &m.L[i];
             qdw_register(l->q, D2, q_out); qdw_register(l->k, D2, kv_out);
@@ -2950,18 +3924,11 @@ int main(int argc, char **argv) {
             qdw_register(l->dn_qkv, D2, qc->dn_conv_dim);
             qdw_register(l->dn_z, D2, qc->dn_vheads * qc->dn_vdim);
             qdw_register(l->dn_out, qc->dn_vheads * qc->dn_vdim, D2);
+            QDW_FREE_NEW();
         }
         qdw_register(m.lm_head, D2, qc->vocab);
-        /* Free the f32 originals -- the pointers only serve as lookup keys in
-         * matmul_d from here on (never dereferenced again).
-         * COLI_KEEP_F32=1 keeps them (debug). */
-        double freed = 0;
-        if (!getenv("COLI_KEEP_F32")) {
-            for (int i = 0; i < g_qdw_n; i++) {
-                freed += (double)g_qdw[i].I * g_qdw[i].O * sizeof(float);
-                free((void*)g_qdw[i].w);
-            }
-        }
+        QDW_FREE_NEW();
+        #undef QDW_FREE_NEW
         fprintf(stderr, "[dense-i8] %d matrices quantized in %.1f s, %.1f GB f32 freed\n",
                 g_qdw_n, now_s()-tq, freed/1073741824.0);
     }
@@ -3060,6 +4027,19 @@ int main(int argc, char **argv) {
         if (!(nws && *nws=='1')) tier_warmstart(&m, expert_is_int4);
     }
 
+#if defined(__AVX512F__)
+    {
+        const char *e = getenv("Q36_Q4_DIRECT");
+        if (expert_is_int4 && g_expert_gs && !(g_expert_gs & 31) && !qt_ready() && !(e && *e == '0')) {
+            for (int i = 0; i < m.c.n_layers; i++)
+                if (m.cache[i].n) { fprintf(stderr, "[qwen36] int4-direct skipped: slots already loaded\n"); goto q4_done; }
+            g_q4_direct = 1;
+            fprintf(stderr, "[qwen36] int4 experts computed packed (half the slot RAM)\n");
+        }
+    }
+q4_done:
+#endif
+    if (!qt_ready()) hot_start(&m, snap);
     /* coli serve mode: speak the gateway wire protocol instead of argv
      * generation. AFTER the tier init: serve sessions ride the VRAM experts
      * exactly like argv runs, and serve_loop never returns. */
