@@ -109,6 +109,7 @@ static SMap  g_merge;               /* "a\x1F b" pair -> rank (encode) */
 static char  byte_sym_utf8[256][8]; /* byte -> UTF-8 of mapped codepoint */
 static short g_unmap[512];          /* mapped codepoint -> original byte (-1 = unused) */
 static int   g_nspecial = 0;
+static unsigned char *g_sp_text = NULL;   /* added token with "special": false (<think>, </think>, ...) */
 static char **g_sp_str = NULL; static int *g_sp_id = NULL; static int *g_sp_len = NULL;
 
 static const char *jstr(jval *o,const char *k){ jval *v=json_get(o,k); return (v&&v->t==J_STR)?v->str:NULL; }
@@ -327,12 +328,15 @@ static void load_tokenizer(const char *path){
         g_sp_str = malloc(g_nspecial*sizeof(char*));
         g_sp_id   = malloc(g_nspecial*sizeof(int));
         g_sp_len  = malloc(g_nspecial*sizeof(int));
+        g_sp_text = calloc((size_t)g_nspecial, 1);
         for (int k=0;k<adds->len;k++){
             jval *t = adds->kids[k];
             const char *c = jstr(t,"content");
             g_sp_str[k] = c?strdup(c):strdup("");
             g_sp_id[k]  = (int)jnum(t,"id");
             g_sp_len[k] = (int)strlen(g_sp_str[k]);
+            jval *sp = json_get(t, "special");
+            g_sp_text[k] = sp && sp->t == J_BOOL && !sp->boolean;
         }
     }
     build_byte_sym();
@@ -427,6 +431,14 @@ static void sse_chunk(const char *json){
  * <0xXX> byte-fallback tokens emit the raw byte directly. */
 static void decode_id_to_bytes(int id, unsigned char *out, int *outn){
     *outn = 0;
+    /* Added tokens outside the BPE vocab: the non-special ones are text (as
+     * with HF skip_special_tokens), so </think> reaches the server's split. */
+    if (g_tok && id >= g_tok_n && g_sp_text)
+        for (int k = 0; k < g_nspecial; k++)
+            if (g_sp_id[k] == id && g_sp_text[k] && g_sp_len[k] < 250) {
+                memcpy(out, g_sp_str[k], (size_t)g_sp_len[k]); *outn = g_sp_len[k];
+                return;
+            }
     if (!g_tok || id<0 || id>=g_tok_n) return;
     const unsigned char *pc = (const unsigned char*)g_tok[id];
     /* byte-fallback token: <0xXX> -> raw byte */
@@ -3723,6 +3735,24 @@ static float *pc_prefill(Model *m, const char *text, const int *ids, int np){
     return step(m, ids + from, np - from, from);
 }
 
+/* Thinking budget: when the prompt opens a think block, after Q36_THINK_MAX
+ * reasoning tokens (default 400, about 300 words; 0 = no limit) the engine
+ * writes Qwen's own early-exit sentence and </think> itself, so the answer
+ * starts from the reasoning so far. A request with little room (max_tokens)
+ * gets a smaller budget: half of what is left after the closing sentence, so
+ * the block always closes and the answer keeps the other half. */
+static const char q36_think_stop[] =
+    "\n\nConsidering the limited time by the user, I have to give the solution "
+    "based on the thinking directly now.\n</think>\n\n";
+static int think_budget(const char *text){
+    static const char open_tag[] = "<think>\n";
+    size_t tl = strlen(text), ol = sizeof(open_tag) - 1;
+    if (tl < ol || strcmp(text + tl - ol, open_tag)) return -1;
+    const char *e = getenv("Q36_THINK_MAX");
+    int v = e ? atoi(e) : 400;
+    return v > 0 ? v : -1;
+}
+
 static void serve_one(Model *m, ServeReq *q){
     int *ids=NULL, np=0;
     encode_text(q->payload, &ids, &np);          /* payload is raw prompt text; qwen36 adds no BOS */
@@ -3747,6 +3777,15 @@ static void serve_one(Model *m, ServeReq *q){
     float *lo = pc_prefill(m, q->payload, ids, np);
     int gen=0, limited=1, forwards=1;   /* il prefill e' il primo forward */
     int *gen_ids = malloc((size_t)q->max_tok * sizeof(int)), stepped = 0;
+    int think_left = think_budget(q->payload), think_close = -1, *force = NULL, force_n = 0;
+    if (think_left > 0) {
+        for (int k = 0; k < g_nspecial; k++) if (!strcmp(g_sp_str[k], "</think>")) think_close = g_sp_id[k];
+        encode_text(q36_think_stop, &force, &force_n);
+        force = realloc(force, (size_t)(force_n + 1) * sizeof(int));
+        if (think_close < 0 || !force) think_left = -1;
+        int room = (q->max_tok - force_n) / 2;
+        if (think_left > room) think_left = room > 0 ? room : -1;
+    }
     const double s_disk=m->t_disk, s_attn=tm_sum(0)+tm_sum(1), s_moe=tm_sum(2), s_head=tm_sum(5);
     int eos_ids[4]; int n_eos=serve_eos_ids(eos_ids,4);
     double t0=now_s();
@@ -3768,15 +3807,33 @@ static void serve_one(Model *m, ServeReq *q){
             free(lo); lo=NULL;
             if(sbn>0) serve_data(q->id,(char*)sbuf,sbn);
             printf("ERROR %s CANCELLED\n",q->id); fflush(stdout);
-            free(ids); free(gen_ids);
+            free(ids); free(gen_ids); free(force);
             return;
         }
         /* The next logits are not needed after the final requested token.
          * serve_one() resets the recurrent/KV state for every request, so
          * stepping here would only run a full discarded decode pass. */
         if(s == q->max_tok - 1) break;
+        if(tk == think_close) think_left = -1;
+        if(think_left > 0 && --think_left == 0){
+            think_left = -1;
+            if(gen_ids && s + force_n < q->max_tok - 1){
+                /* stream and step the closing text with this token */
+                memmove(force + 1, force, (size_t)force_n * sizeof(int)); force[0] = tk;
+                for(int f = 1; f <= force_n; f++){
+                    decode_id_to_bytes(force[f], tmp, &tn); utf8_drain(sbuf,&sbn,tmp,tn,chunk,&cn);
+                    if(cn>0) serve_data(q->id,(char*)chunk,cn);
+                    gen_ids[gen++] = force[f];
+                }
+                fprintf(stderr, "[think] budget reached: closed the think block\n");
+                lo = step(m, force, force_n + 1, np+s); forwards++; stepped += force_n + 1;
+                s += force_n;
+                continue;
+            }
+        }
         lo = step(m, &tk, 1, np+s); forwards++; stepped++;
     }
+    free(force);
     if(sbn>0) serve_data(q->id,(char*)sbuf,sbn);   /* flush trailing partial UTF-8 */
     free(lo);
     double dt=now_s()-t0;
@@ -4615,8 +4672,8 @@ static void qwen36_edge_tokenizer_destroy(void) {
     free(g_merge.keys); free(g_merge.vals); free(g_merge.used);
     memset(&g_rev, 0, sizeof(g_rev)); memset(&g_merge, 0, sizeof(g_merge));
     for (int item = 0; item < g_nspecial; item++) free(g_sp_str[item]);
-    free(g_sp_str); free(g_sp_id); free(g_sp_len);
-    g_sp_str = NULL; g_sp_id = NULL; g_sp_len = NULL; g_nspecial = 0;
+    free(g_sp_str); free(g_sp_id); free(g_sp_len); free(g_sp_text);
+    g_sp_str = NULL; g_sp_id = NULL; g_sp_len = NULL; g_sp_text = NULL; g_nspecial = 0;
 }
 
 static void qwen36_edge_engine_destroy(void *engine_impl) {
