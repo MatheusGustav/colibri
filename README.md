@@ -1,3 +1,10 @@
+<!-- FORK: otimizações para rodar o Qwen3.6-35B-A3B num notebook de 12 GB.
+     Veja README-qwen36-notebook.md e a branch qwen36-notebook-otimizacoes.
+     Este é um fork de github.com/JustVugg/colibri (Apache 2.0). -->
+> **Fork:** otimizações para rodar o **Qwen3.6-35B-A3B num notebook de 12 GB** —
+> veja **[README-qwen36-notebook.md](./README-qwen36-notebook.md)**. O README
+> original do colibri segue abaixo.
+
 <p align="center">
   <img src="assets/colibri-logo.svg" width="560" alt="colibrì — tiny engine, immense model">
 </p>
