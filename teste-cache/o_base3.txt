@@ -1,0 +1,36 @@
+== qwen36 Phase-2 engine | cache=40/layer bits=4 ctx=8192 pilot=0 wide=1 hot=0 smooth=0.30 conf=0.92 ==
+[tok] loaded 248044 pieces (max id 248043) from /home/matheus/Models/qwen36_i4_gs64/tokenizer.json
+[enc] prompt tokens: 155 | generating 64 new tokens
+[meta] loaded: q_heads=16 kv_heads=2 head_dim=256 q_head_dim=512 k_head_dim=256 v_head_dim=256 o_in=4096 rotary_dim=64 n_experts=256 topk=8 inter=512 shared_inter=512 n_group=1 topk_group=1 attn_output_gate=1 n_active=10
+[meta] DeltaNet: vheads=32 kheads=16 kdim=128 vdim=128 convk=4 conv_dim=8192
+[qwen36] group-scaled experts: gs=64
+resident weights loaded in 11.5s | RSS after load: 2.93 GB
+[dense-i8] 291 matrices quantized while loading; embedding rows read from disk
+[qwen36] expert format on disk: int4 packed (tier fmt=4)
+[qwen36] int4 experts computed packed (half the slot RAM)
+[hot] warmed 1600 experts from usage history in 3.2 s
+Generated (64 new tokens):
+Text : Para resolver esses dois problemas, precisamos separar o **registro histórico** (o que foi vendido) da **tabela de referência atual** (preços de[timers] window: moe 280 ms/token (last 32)
+ catálogo) e adicionar um **estado de execução**. Aqui está a solução em poucos passos:
+
+### 1. Resolver o problema de preços alterados (Hist
+TTFT: 24.41 s (time to first token)
+[timers] decode: 63 tokens  (shared/router are subsets of moe_total)
+[timers]   deltanet      3645.7 ms     57.87 ms/token
+[timers]   attention      996.8 ms     15.82 ms/token
+[timers]   moe_total    17793.0 ms    282.43 ms/token
+[timers]   (shared)       390.2 ms      6.19 ms/token
+[timers]   (router)       109.8 ms      1.74 ms/token
+[timers]   lm_head       1231.2 ms     19.54 ms/token
+[timers]   TOTAL        23666.6 ms    375.66 ms/token
+[timers]   step() total: 391.3 ms/token (outside the phases: 15.7)
+[timers]   dn-sub: proj 33.5 | conv 4.6 | l2n+rec 6.6 | norm+out 13.0 ms/token
+[timers] prefill: 155 tokens  dn=6766 attn=1689 moe=15798(sh=659 rt=112) head=20 ms
+[timers]   moe-grouped: load 7174 | compute 7766 ms
+[timers]   expert loads: 10643 | pread 36601 ms | unpack 0 ms (summed over threads)
+[timers]   dn-batched: in-proj 3998 | out-proj 1264 ms
+
+PEAK RSS: 4.66 GB
+Expert cache hit rate: 64.1% (hit=16112 miss=9043)
+Speed: 1.30 tok/s (49.1s for 64 tokens)
+PICO_KB 4887148

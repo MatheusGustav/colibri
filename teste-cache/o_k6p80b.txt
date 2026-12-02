@@ -1,0 +1,39 @@
+== qwen36 Phase-2 engine | cache=40/layer bits=4 ctx=8192 pilot=0 wide=1 hot=0 smooth=0.30 conf=0.92 ==
+[tok] loaded 248044 pieces (max id 248043) from /home/matheus/Models/qwen36_i4_gs64/tokenizer.json
+[enc] prompt tokens: 155 | generating 64 new tokens
+[meta] loaded: q_heads=16 kv_heads=2 head_dim=256 q_head_dim=512 k_head_dim=256 v_head_dim=256 o_in=4096 rotary_dim=64 n_experts=256 topk=8 inter=512 shared_inter=512 n_group=1 topk_group=1 attn_output_gate=1 n_active=10
+[meta] DeltaNet: vheads=32 kheads=16 kdim=128 vdim=128 convk=4 conv_dim=8192
+[qwen36] group-scaled experts: gs=64
+resident weights loaded in 11.5s | RSS after load: 2.93 GB
+[dense-i8] 291 matrices quantized while loading; embedding rows read from disk
+[qwen36] expert format on disk: int4 packed (tier fmt=4)
+[qwen36] int4 experts computed packed (half the slot RAM)
+[hot] warmed 1600 experts from usage history in 3.0 s
+Generated (64 new tokens):
+Text : Para resolver esses dois problemas críticos (histórico de preços e rastreamento de status), precisamos transformar o sistema de um cálculo "sob demanda" para um sistema[timers] window: moe 157 ms/token (last 32)
+ de "instantâneo" (snapshot) e adicionar um campo de estado.
+
+Aqui está a solução em poucos passos:
+
+### 1. Resolver o
+TTFT: 18.70 s (time to first token)
+[timers] decode: 63 tokens  (shared/router are subsets of moe_total)
+[timers]   deltanet      3781.0 ms     60.02 ms/token
+[timers]   attention     1005.2 ms     15.96 ms/token
+[timers]   moe_total     9216.1 ms    146.29 ms/token
+[timers]   (shared)       385.1 ms      6.11 ms/token
+[timers]   (router)        70.1 ms      1.11 ms/token
+[timers]   lm_head       1279.2 ms     20.31 ms/token
+[timers]   TOTAL        15281.6 ms    242.56 ms/token
+[timers]   step() total: 258.0 ms/token (outside the phases: 15.5)
+[timers]   dn-sub: proj 34.7 | conv 4.9 | l2n+rec 7.2 | norm+out 13.0 ms/token
+[timers] prefill: 155 tokens  dn=6315 attn=1631 moe=10605(sh=672 rt=105) head=19 ms
+[timers]   Q36_TOPP: 4.75 experts per token-layer
+[timers]   moe-grouped: load 5043 | compute 4722 ms
+[timers]   expert loads: 6854 | pread 25926 ms | unpack 0 ms (summed over threads)
+[timers]   dn-batched: in-proj 3664 | out-proj 1223 ms
+
+PEAK RSS: 4.66 GB
+Expert cache hit rate: 66.6% (hit=10483 miss=5254)
+Speed: 1.83 tok/s (35.0s for 64 tokens)
+PICO_KB 4884696

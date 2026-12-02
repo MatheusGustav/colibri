@@ -1,0 +1,7 @@
+<|im_start|>user
+Tenho um sistema em Laravel para uma oficina mecânica. Hoje cada ordem de serviço tem cliente, veículo, lista de peças e lista de serviços, e o valor total é calculado somando tudo na hora de mostrar a tela. O problema é que, quando o preço de uma peça muda no cadastro, as ordens antigas também mudam de valor, e o dono da oficina reclamou porque os relatórios do mês passado ficaram diferentes do que ele imprimiu na época. Também quero que o mecânico consiga marcar quando cada serviço foi terminado, para o cliente acompanhar pelo celular. Explique, em poucos passos, como você mudaria o banco de dados e o código para resolver esses dois problemas.<|im_end|>
+<|im_start|>assistant
+<think>
+
+</think>
+
